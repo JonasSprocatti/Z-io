@@ -32,7 +32,7 @@ Tudo roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prioridade
    - **Baixar vídeo** salva o MP4 da visita;
    - **Gravação inteira** abre a gravação do DVR já no momento da visita.
 
-Exemplo do caso dos Correios (entrega registrada às 20h43 de 08/12, saiu para entrega às 11h40): câmeras 2 e 7, de 08/12 11:40 a 08/12 21:00. Pelo endereço, o formulário já vem preenchido:
+O formulário também pode vir preenchido pelo endereço. Por exemplo, câmeras 2 e 7, de 08/12 às 11:40 até 21:00:
 
 ```
 https://<nome-do-pi>.<sua-rede>.ts.net/#pessoas?cams=2,7&inicio=2026-12-08T11:40&fim=2026-12-08T21:00

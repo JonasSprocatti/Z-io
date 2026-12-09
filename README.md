@@ -227,7 +227,7 @@ Na aba **Pessoas** (só administradores), escolha as câmeras e um período: o P
 
 Em **Procurar por foto**, cadastre uma pessoa e mande fotos dela: o Zóio mostra os momentos, em todas as buscas já feitas, em que ela aparece, pelo rosto ou, sem rosto, pela cor da roupa.
 
-Exemplo (entrega que os Correios dizem ter feito em 08/12 entre 11h40 e 20h43, câmeras 2 e 7):
+Pela linha de comando, por exemplo nas câmeras 2 e 7 numa tarde inteira:
 
 ```bash
 sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"
