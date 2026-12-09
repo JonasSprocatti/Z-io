@@ -96,6 +96,9 @@ class Config:
     bell_names: list[str] = field(default_factory=list)  # uma campainha por casa, na ordem
     garage_travel: int = 30  # segundos que o motor leva para abrir ou fechar
     gate_error: str | None = None  # configuração do porteiro com problema
+    # Pessoas nas gravações (serviço zoio-pessoas)
+    pessoas_threads: int = 3  # núcleos para o detector (o Pi 3 tem 4; sobra um para o resto)
+    pessoas_max_mb: int = 3000  # espaço para os vídeos curtos das buscas
 
     @property
     def gate_enabled(self) -> bool:
@@ -204,4 +207,6 @@ def load(env_file: str | None = None) -> Config:
         bell_names=[n.strip() for n in env.get("ZOIO_BELL_NAMES", "").split(",")] if env.get("ZOIO_BELL_NAMES", "").strip() else [],
         garage_travel=int(env.get("ZOIO_GARAGE_TRAVEL", "30")),
         gate_error=gate_error,
+        pessoas_threads=max(1, int(env.get("ZOIO_PESSOAS_THREADS", "3"))),
+        pessoas_max_mb=int(env.get("ZOIO_PESSOAS_MAX_MB", "3000")),
     )

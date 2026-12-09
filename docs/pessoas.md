@@ -1,0 +1,151 @@
+# Pessoas nas gravações
+
+O Zóio procura pessoas nas gravações que já estão no DVR e separa quem **parou** na frente da câmera de quem só passou. Para cada pessoa ele guarda o horário, quanto tempo ficou, a melhor foto, o rosto (quando deu para ver) e um vídeo curto da visita. Também dá para cadastrar uma pessoa com fotos e ver em que momentos ela aparece.
+
+Foi feito para perguntas como "o carteiro veio mesmo?": em vez de assistir horas de gravação, você olha uma lista de poucas visitas, cada uma com foto e vídeo.
+
+Tudo roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prioridade baixa. Nada sai de casa: as gravações, as fotos e os rostos ficam no Pi. Só aparelhos **administradores** veem a aba Pessoas.
+
+## Sumário
+
+- [Como usar pelo app](#como-usar-pelo-app)
+- [Procurar por foto](#procurar-por-foto)
+- [Linha de comando](#linha-de-comando)
+- [Quanto tempo leva](#quanto-tempo-leva)
+- [O que ele acerta e o que não acerta](#o-que-ele-acerta-e-o-que-não-acerta)
+- [Como funciona por dentro](#como-funciona-por-dentro)
+- [Configuração](#configuração)
+- [Problemas comuns](#problemas-comuns)
+
+## Como usar pelo app
+
+1. Abra a aba **Pessoas**.
+2. Em **Procurar pessoas nas gravações**, marque as câmeras que mostram o lugar, escolha o **começo** e o **fim** (na hora do DVR) e quanto tempo alguém precisa ficar para contar como parado (padrão 15 segundos).
+3. Toque em **Procurar**. A busca vai para a fila e o Pi começa a baixar as gravações do DVR. Pode fechar o app: o resultado vai aparecendo sozinho, e a previsão de quanto falta aparece depois de alguns minutos.
+4. Na tela da busca:
+   - a **linha do tempo** mostra cada passagem por câmera (as mais fortes são de quem parou);
+   - **Pararam** mostra só quem ficou o tempo mínimo; **Todas** mostra também quem só passou; **Com rosto**, só as passagens em que deu para ver um rosto;
+   - dá para filtrar por câmera e ordenar **por horário** ou por **quem ficou mais**.
+5. Toque numa passagem para ver a foto grande, o recorte da pessoa, o rosto e o vídeo da visita. Nesse painel:
+   - **Parecidos** procura a mesma pessoa nas outras passagens (pelo rosto ou pela roupa);
+   - **Quem é?** cadastra a pessoa (ou junta a uma já cadastrada) usando o rosto dessa passagem;
+   - **Baixar vídeo** salva o MP4 da visita;
+   - **Gravação inteira** abre a gravação do DVR já no momento da visita.
+
+O formulário também pode vir preenchido pelo endereço. Por exemplo, câmeras 2 e 7, de 08/12 às 11:40 até 21:00:
+
+```
+https://<nome-do-pi>.<sua-rede>.ts.net/#pessoas?cams=2,7&inicio=2026-12-08T11:40&fim=2026-12-08T21:00
+```
+
+O DVR apaga as gravações mais antigas quando o HD enche, então vale procurar logo depois do acontecido.
+
+## Procurar por foto
+
+1. Em **Procurar por foto**, digite um nome (por exemplo, "Carteiro") e toque em **Adicionar**.
+2. Abra a pessoa e toque em **Mandar fotos**. Mande uma ou mais fotos com o rosto bem visível, de frente e de perto. Fotos grandes são reduzidas no próprio celular antes de subir.
+3. O Pi acha o rosto em cada foto e mostra quantos achou. Numa foto de corpo inteiro, ele também guarda a cor da roupa. Foto sem rosto fica marcada "sem rosto" e só vale pela roupa, se for de corpo inteiro.
+4. **Momentos em que aparece** lista as passagens de todas as buscas já feitas, das mais parecidas para as menos:
+   - **rosto muito parecido** ou **rosto parecido**: comparação dos rostos (SFace);
+   - **talvez**: rosto com semelhança baixa, vale conferir pela foto;
+   - **roupa parecida**: compara a cor da roupa (tronco e pernas) com as passagens de dia. Vem depois dos rostos e é bem menos certeira: só ajuda se a pessoa estava com a mesma roupa. Em **Parecidos**, a roupa compara dia com dia e noite com noite.
+
+As buscas novas entram na comparação assim que terminam. Para a pessoa aparecer, a câmera precisa ter gravado o período: o Zóio compara com as passagens que as buscas já encontraram.
+
+## Linha de comando
+
+```bash
+sudo zoio pessoas testar      # carrega os modelos e mede a velocidade no Pi
+sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"
+sudo zoio pessoas estado      # andamento das últimas buscas (ou: estado 3)
+sudo zoio pessoas resultado 3 # quem parou na busca 3 (--todas: também quem só passou)
+sudo zoio pessoas parar 3     # cancela a busca 3
+```
+
+`--minimo N` (em `buscar`) muda quantos segundos contam como "parou" (padrão 15). Uma busca pode ter até 48 horas de gravação. As buscas rodam uma de cada vez, na ordem; as outras esperam "na fila".
+
+O serviço que faz o trabalho é o `zoio-pessoas`:
+
+```bash
+systemctl status zoio-pessoas
+journalctl -u zoio-pessoas -f    # log da análise ao vivo
+```
+
+## Quanto tempo leva
+
+O que mais pesa é baixar as gravações do DVR: no Pi pelo Wi-Fi, perto de 1 MB/s, o mesmo ritmo do **Assistir** da aba Gravações. Quanto uma hora de gravação ocupa depende da câmera e do movimento; o app mostra quanto já baixou e a previsão de quanto falta.
+
+A análise acontece enquanto baixa. O Pi 3 olha um quadro a cada ~2 segundos de vídeo (os quadros completos que o DVR grava), e só procura pessoas quando a imagem mudou, quando já tem alguém na cena ou a cada 20 segundos. Uma tarde parada passa rápido; uma rua movimentada demora mais. `sudo zoio pessoas testar` mede o tempo por quadro no seu Pi.
+
+Enquanto analisa, o Pi continua mostrando o ao vivo normalmente: o serviço fica com a menor prioridade de processador e disco, e no máximo 600 MB de memória.
+
+## O que ele acerta e o que não acerta
+
+- **Pessoa parada na frente do portão** é o caso mais fácil: ela aparece em vários quadros seguidos, e o tempo parado sai com precisão de poucos segundos.
+- **Quem passa correndo** pode aparecer em um ou dois quadros só (um a cada ~2 s). Ele entra em **Todas**, não em **Pararam**.
+- **Pessoa de moto ou dentro do carro** só conta se der para ver a pessoa. Um entregador que nem desce da moto pode aparecer como passagem curta.
+- **Rosto** só sai quando a pessoa chega perto da câmera e olha mais ou menos para ela. Em câmera alta ou de longe, quase nunca. Aí a comparação é pela roupa, que é bem menos certeira (duas pessoas de camiseta preta se parecem).
+- **À noite**, com o infravermelho, a imagem fica em preto e branco: a cor da roupa não serve, e o rosto piora.
+- **Coisas paradas que parecem gente** (um boneco, uma roupa no varal) aparecem como "imóvel o tempo todo" e ficam de fora de **Pararam**.
+- **O vídeo da visita** sai da gravação principal, sem recodificar. Nos canais em H.265, ele toca no Safari e no Chrome com aceleração de vídeo; se não tocar, use **Baixar vídeo** ou **Gravação inteira**.
+
+## Como funciona por dentro
+
+```
+DVR ──DVRIP──► zoio-pessoas ──► SQLite (/var/lib/zoio/zoio.db) ◄── zoio (app e API)
+               │                 /var/lib/zoio/pessoas/  (fotos, rostos, vídeos)
+               ├─ YOLO26n  (pessoas)
+               ├─ YuNet    (rostos)
+               └─ SFace    (rosto → 128 números)
+```
+
+1. **Lista e baixa.** Para cada câmera, lista os arquivos do período no DVR e baixa um de cada vez pelo DVRIP. A fila do download é limitada: quando a análise fica para trás, o Pi para de ler e o próprio TCP segura o DVR, em vez de encher a memória. Se o download cair, baixa aquele arquivo de novo (até 3 tentativas), e a análise continua de onde tinha parado.
+2. **Horário exato.** Cada quadro completo do fluxo da Xiongmai traz a data e a hora gravadas; é por elas que o Zóio sabe a hora de cada imagem, sem depender do nome do arquivo.
+3. **Rolo.** O vídeo baixado fica num "rolo" de pedaços de 30 s, sem recodificar, só pelo tempo necessário para recortar o vídeo de cada visita. Depois é apagado.
+4. **Decodifica só os quadros completos** (PyAV), a 640 pixels de largura e já em 16:9.
+5. **Movimento.** Compara a imagem com a anterior em blocos (160x90). Sem mudança, não roda o detector, a não ser que já tenha alguém na cena ou que tenham passado 20 s.
+6. **Pessoas.** O YOLO26n (ONNX Runtime, 3 threads) acha as pessoas.
+7. **Acompanhamento.** Liga cada pessoa à do quadro anterior pela sobreposição, pela distância, pelo tamanho e pela cor da roupa. Quem some por mais de 10 s encerra a passagem.
+8. **Rosto.** Quando a pessoa está grande o bastante, recorta a cabeça da imagem original (mais nítida que a analisada), acha o rosto com o YuNet, alinha pelos olhos, nariz e boca e calcula o vetor com o SFace. Guarda os 3 melhores rostos de cada passagem.
+9. **Roupa.** Histograma de cor do tronco e das pernas, para comparar quando não há rosto.
+10. **Grava a passagem:** foto da cena com a pessoa marcada, recorte, rosto, e para quem parou o vídeo da visita (5 s antes até 4 s depois; visita longa vira começo e fim). O vídeo sai do rolo por remux do ffmpeg, com a proporção certa.
+
+O servidor principal (`zoio`) não carrega nada disso: ele só lê e escreve as tabelas da busca no SQLite e serve as imagens. O serviço `zoio-pessoas` pega a próxima busca da fila, escreve o andamento a cada 2 s e avisa que está vivo a cada 15 s. Se o Pi reiniciar no meio, a busca interrompida volta para a fila e continua de onde parou.
+
+Os modelos, de onde vieram e as licenças estão em [server/zoio/modelos/LEIA-ME.md](../server/zoio/modelos/LEIA-ME.md).
+
+### API (só aparelhos administradores)
+
+| Método e caminho | Para quê |
+|---|---|
+| `GET /api/pessoas` | buscas, pessoas cadastradas e situação do serviço |
+| `POST /api/pessoas/buscas` | nova busca: `{cameras, begin, end, min_stay}` |
+| `GET /api/pessoas/buscas/{id}` · `/linha` · `/passagens` | andamento, linha do tempo e lista (`filtro`, `ordem`, `camera`, `limit`, `offset`) |
+| `POST /api/pessoas/buscas/{id}/parar` · `/apagar` | cancela ou apaga a busca e os arquivos dela |
+| `GET /api/pessoas/passagens/{id}` · `/video.mp4` · `/{recorte,quadro,rosto}.jpg` · `/parecidos` | uma passagem, o vídeo, as imagens e as parecidas |
+| `POST /api/pessoas/passagens/{id}/procurada` | "Quem é?": cria a pessoa ou junta a uma existente |
+| `POST /api/pessoas/procuradas` · `GET/POST /api/pessoas/procuradas/{id}` · `/apagar` | cadastrar, ver, renomear e apagar uma pessoa |
+| `POST /api/pessoas/procuradas/{id}/fotos` · `GET .../momentos` | mandar uma foto (JPEG ou PNG, até 8 MB) e ver os momentos |
+| `GET /api/pessoas/fotos/{id}.jpg` · `POST .../apagar` | ver ou apagar uma foto |
+
+## Configuração
+
+No `/etc/zoio/zoio.env` (depois de mudar: `sudo systemctl restart zoio-pessoas`):
+
+| Variável | Para quê | Padrão |
+|---|---|---|
+| `ZOIO_PESSOAS_THREADS` | Núcleos do processador que a análise usa | `3` |
+| `ZOIO_PESSOAS_MAX_MB` | Espaço máximo dos vídeos das visitas; os das buscas mais antigas saem primeiro (as fotos ficam) | `3000` |
+
+Apagar uma busca no app apaga as fotos, os rostos e os vídeos dela. Apagar uma pessoa apaga as fotos que você mandou.
+
+## Problemas comuns
+
+| Sintoma | O que fazer |
+|---|---|
+| "O serviço de análise do Pi não está rodando" | `sudo systemctl status zoio-pessoas` e `journalctl -u zoio-pessoas -n 50`. Se o serviço não existe, atualize o Zóio (`cd ~/zoio && git pull && sudo ./deploy/install.sh`). |
+| "Sem o modelo de rostos no Pi" | O instalador não conseguiu baixar o SFace. Rode `sudo ./deploy/install.sh` de novo com internet. |
+| Câmera com "nenhuma gravação nesse período" | O DVR não gravou ali nesse horário (gravação só por movimento, HD cheio que já apagou, câmera desligada). Confira na aba Gravações. |
+| Erros de download numa câmera | O Wi-Fi do Pi caiu ou o DVR recusou. A busca tenta de novo e segue para o próximo arquivo; o erro aparece no andamento. Rode a busca de novo só naquele horário. |
+| Busca muito lenta | Normal com Wi-Fi fraco: o download é o gargalo. O cabo de rede no Pi ajuda muito. |
+| Nenhum rosto encontrado | A câmera está longe ou alta demais para rostos. Use **Parecidos** (roupa) e confira as fotos. |

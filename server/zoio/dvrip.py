@@ -130,8 +130,13 @@ class Connection:
     def _fail_pending(self, exc: Exception) -> None:
         if self._waiting and not self._waiting[1].done():
             self._waiting[1].set_exception(exc)
-        if self._stream:
-            self._stream.put_nowait(None)
+        if self._stream is not None:
+            while True:  # numa fila limitada e cheia, o fim do fluxo vale mais que o último pedaço
+                try:
+                    self._stream.put_nowait(None)
+                    break
+                except asyncio.QueueFull:
+                    self._stream.get_nowait()
 
     def _send(self, msgid: int, payload: dict | bytes) -> None:
         if self._writer is None:
@@ -181,9 +186,11 @@ class Connection:
             if msgid == PLAYBACK + 1 and body[:1] == b"{":
                 # Resposta JSON ao DownloadStart; se for erro, encerra o fluxo.
                 if _decode_json(body).get("Ret") not in OK:
-                    self._stream.put_nowait(None)
+                    await self._stream.put(None)
                 return
-            self._stream.put_nowait(body if body else None)
+            # Com fila limitada, esperar aqui para de ler o socket: o TCP segura o DVR
+            # enquanto quem consome (a análise de pessoas, por exemplo) não alcança.
+            await self._stream.put(body if body else None)
             return
         if self._waiting and msgid == self._waiting[0] and not self._waiting[1].done():
             try:
@@ -254,8 +261,12 @@ class Connection:
             start = page[-1]["BeginTime"]
         return results
 
-    async def download(self, filename: str, begin: str, end: str) -> AsyncIterator[bytes]:
-        """Baixa um arquivo gravado e devolve os pedaços no formato privado do DVR."""
+    async def download(self, filename: str, begin: str, end: str, max_chunks: int = 0) -> AsyncIterator[bytes]:
+        """Baixa um arquivo gravado e devolve os pedaços no formato privado do DVR.
+
+        Com `max_chunks`, no máximo esse tanto de pedaços espera na memória; o
+        resto fica no DVR até o consumidor pedir (controle de fluxo do TCP).
+        """
         params = {
             "PlayMode": "ByName",
             "FileName": filename,
@@ -269,7 +280,7 @@ class Connection:
         )
         if claim.get("Ret") not in OK:
             raise DVRIPError(f"DVR recusou a reprodução ({claim.get('Ret')})")
-        queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(max_chunks)
         async with self._lock:
             self._stream = queue
             self._send(
@@ -285,6 +296,8 @@ class Connection:
                     yield chunk
             finally:
                 self._stream = None
+                while not queue.empty():  # solta o leitor, se ele estava esperando vaga na fila
+                    queue.get_nowait()
         if self._writer and not self.closed.is_set():
             try:
                 await self.request(

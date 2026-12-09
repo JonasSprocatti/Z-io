@@ -4,13 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zoio"
-version = "0.6.5"
+version = "0.7.0"
 description = "Servidor leve para ver as câmeras do DVR de casa (Raspberry Pi + Tailscale)"
 requires-python = ">=3.10"
 dependencies = ["aiohttp>=3.8", "cryptography>=3.4"]
 
 [project.optional-dependencies]
 test = ["pytest", "pytest-asyncio", "pytest-aiohttp", "noiseprotocol"]
+# Busca de pessoas nas gravações (serviço zoio-pessoas). O instalador do Pi usa versões fixas.
+pessoas = ["numpy>=1.24", "onnxruntime>=1.17", "av>=13", "pillow>=10"]
 
 [project.scripts]
 zoio = "zoio.__main__:main"
@@ -19,4 +21,4 @@ zoio = "zoio.__main__:main"
 packages = ["zoio"]
 
 [tool.setuptools.package-data]
-zoio = ["web/*", "web/icons/*"]
+zoio = ["web/*", "web/icons/*", "modelos/*"]

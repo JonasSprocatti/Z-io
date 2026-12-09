@@ -21,6 +21,7 @@ from .config import Config
 from .devices import APPROVED, PENDING, REVOKED, DeviceError, Devices, normalize_code, portaria_message
 from .devices import public as public_device
 from .esphome import EspHomeError
+from .pessoas import IMAGE_KINDS, Pessoas, PessoasError
 from .porteiro import FAILED, GATE_ID, GateBusy, GateError, Porteiro
 from .push import Notifier
 from .store import PORTARIA_KINDS, Store
@@ -39,6 +40,7 @@ NOTIFIER = "zoio_notifier"
 HTTP = "zoio_http"
 DEVICES = "zoio_devices"
 PORTEIRO = "zoio_porteiro"
+PESSOAS = "zoio_pessoas"
 BG_TASKS = "zoio_bg_tasks"
 
 SESSION_COOKIE = "zoio_sessao"
@@ -586,6 +588,229 @@ async def api_device_house(request: web.Request) -> web.Response:
     return web.json_response(public_device(device, me["id"]))
 
 
+# ---------------------------------------------------------------- pessoas nas gravações
+# Tudo só para aparelho administrador: são fotos e rostos de quem passou na frente de casa.
+
+PHOTO_MAX = 8 * 1024 * 1024
+PHOTO_TYPES = (b"\xff\xd8\xff", b"\x89PNG")
+
+
+def _pessoas(request: web.Request) -> Pessoas:
+    require_admin(request)
+    return request.app[PESSOAS]
+
+
+def _path_id(request: web.Request, name: str = "id") -> int:
+    raw = request.match_info[name]
+    if not raw.isdigit():
+        raise web.HTTPNotFound()
+    return int(raw)
+
+
+def _pessoas_error(exc: PessoasError) -> web.HTTPException:
+    text = str(exc)
+    return web.HTTPNotFound(text=text) if "não encontrad" in text else web.HTTPBadRequest(text=text)
+
+
+async def api_pessoas(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    return web.json_response({"worker": db.worker_status(), "buscas": db.scans(), "procuradas": db.people()})
+
+
+async def api_pessoas_scan_create(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    me = current_device(request)
+    body = await json_body(request)
+    cameras = body.get("cameras")
+    if not isinstance(cameras, list) or not all(isinstance(c, int) and not isinstance(c, bool) for c in cameras):
+        raise web.HTTPBadRequest(text="câmeras inválidas")
+    for c in cameras:
+        _camera_or_404(request, c)
+    min_stay = body.get("min_stay", 15)
+    if isinstance(min_stay, bool) or not isinstance(min_stay, int):
+        raise web.HTTPBadRequest(text="tempo mínimo inválido")
+    try:
+        scan = db.create_scan(cameras, body.get("begin"), body.get("end"), min_stay, by=me["name"] if me else None)
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+    return web.json_response(scan)
+
+
+async def api_pessoas_scan(request: web.Request) -> web.Response:
+    scan = _pessoas(request).scan(_path_id(request))
+    if scan is None:
+        raise web.HTTPNotFound(text="busca não encontrada")
+    return web.json_response(scan)
+
+
+async def api_pessoas_scan_timeline(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    scan_id = _path_id(request)
+    if db.scan(scan_id) is None:
+        raise web.HTTPNotFound(text="busca não encontrada")
+    return web.json_response(db.timeline(scan_id))
+
+
+async def api_pessoas_scan_stop(request: web.Request) -> web.Response:
+    try:
+        return web.json_response(_pessoas(request).cancel_scan(_path_id(request)))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_scan_delete(request: web.Request) -> web.Response:
+    try:
+        _pessoas(request).delete_scan(_path_id(request))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+    return web.json_response({"ok": True})
+
+
+async def api_pessoas_passages(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    scan_id = _path_id(request)
+    if db.scan(scan_id) is None:
+        raise web.HTTPNotFound(text="busca não encontrada")
+    which = request.query.get("filtro", "paradas")
+    if which not in ("paradas", "todas", "rostos"):
+        raise web.HTTPBadRequest(text="filtro inválido")
+    order = request.query.get("ordem", "hora")
+    items = db.passages(scan_id, which, _int(request, "camera"), order, _int(request, "limit", 300), _int(request, "offset", 0))
+    return web.json_response(items)
+
+
+async def api_pessoas_passage(request: web.Request) -> web.Response:
+    item = _pessoas(request).passage(_path_id(request))
+    if item is None:
+        raise web.HTTPNotFound(text="passagem não encontrada")
+    return web.json_response(item)
+
+
+async def api_pessoas_passage_file(request: web.Request) -> web.FileResponse:
+    db = _pessoas(request)
+    passage_id = _path_id(request)
+    kind = request.match_info["kind"]
+    if kind not in IMAGE_KINDS:
+        raise web.HTTPNotFound()
+    path = db.passage_path(passage_id, kind)
+    if not path.exists():
+        raise web.HTTPNotFound(text="imagem não encontrada")
+    return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "private, max-age=86400"})
+
+
+async def api_pessoas_passage_video(request: web.Request) -> web.FileResponse:
+    db = _pessoas(request)
+    passage_id = _path_id(request)
+    path = db.passage_path(passage_id, "video")
+    if not path.exists():
+        raise web.HTTPNotFound(text="vídeo não encontrado")
+    disposition = "attachment" if request.query.get("download") else "inline"
+    return web.FileResponse(path, headers={"Content-Disposition": f'{disposition}; filename="zoio-pessoa-{passage_id}.mp4"', "Cache-Control": "private, max-age=86400"})
+
+
+async def api_pessoas_similar(request: web.Request) -> web.Response:
+    try:
+        return web.json_response(_pessoas(request).similar(_path_id(request)))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_passage_person(request: web.Request) -> web.Response:
+    """'É a fulana': junta a passagem a uma pessoa procurada (ou cria uma com o nome)."""
+    db = _pessoas(request)
+    passage_id = _path_id(request)
+    body = await json_body(request)
+    try:
+        person_id = body.get("procurada")
+        if person_id is None:
+            person_id = db.create_person(str(body.get("name") or ""))["id"]
+        elif isinstance(person_id, bool) or not isinstance(person_id, int):
+            raise web.HTTPBadRequest(text="pessoa inválida")
+        return web.json_response(db.person_from_passage(person_id, passage_id))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_person_create(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    body = await json_body(request)
+    try:
+        return web.json_response(db.create_person(str(body.get("name") or "")))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_person(request: web.Request) -> web.Response:
+    person = _pessoas(request).person(_path_id(request))
+    if person is None:
+        raise web.HTTPNotFound(text="pessoa não encontrada")
+    return web.json_response(person)
+
+
+async def api_pessoas_person_rename(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    body = await json_body(request)
+    try:
+        return web.json_response(db.rename_person(_path_id(request), str(body.get("name") or "")))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_person_delete(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    person_id = _path_id(request)
+    if db.person(person_id) is None:
+        raise web.HTTPNotFound(text="pessoa não encontrada")
+    db.delete_person(person_id)
+    return web.json_response({"ok": True})
+
+
+async def api_pessoas_photo_upload(request: web.Request) -> web.Response:
+    """A foto vem crua no corpo (o app já diminui para no máximo 1600 px)."""
+    db = _pessoas(request)
+    person_id = _path_id(request)
+    if db.person(person_id) is None:
+        raise web.HTTPNotFound(text="pessoa não encontrada")
+    if request.content_length and request.content_length > PHOTO_MAX:
+        raise web.HTTPRequestEntityTooLarge(max_size=PHOTO_MAX, actual_size=request.content_length, text="foto grande demais (máximo 8 MB)")
+    data = bytearray()
+    async for chunk in request.content.iter_chunked(64 * 1024):
+        data += chunk
+        if len(data) > PHOTO_MAX:
+            raise web.HTTPRequestEntityTooLarge(max_size=PHOTO_MAX, actual_size=len(data), text="foto grande demais (máximo 8 MB)")
+    if not data.startswith(PHOTO_TYPES):
+        raise web.HTTPBadRequest(text="envie uma foto JPEG ou PNG")
+    try:
+        return web.json_response(db.add_photo(person_id, bytes(data)))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+async def api_pessoas_photo(request: web.Request) -> web.FileResponse:
+    db = _pessoas(request)
+    path = db.photo_path(_path_id(request))
+    if not path.exists():
+        raise web.HTTPNotFound(text="foto não encontrada")
+    return web.FileResponse(path, headers={"Content-Type": "image/jpeg", "Cache-Control": "private, max-age=86400"})
+
+
+async def api_pessoas_photo_delete(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    photo_id = _path_id(request)
+    if db.photo(photo_id) is None:
+        raise web.HTTPNotFound(text="foto não encontrada")
+    db.delete_photo(photo_id)
+    return web.json_response({"ok": True})
+
+
+async def api_pessoas_matches(request: web.Request) -> web.Response:
+    db = _pessoas(request)
+    person_id = _path_id(request)
+    if db.person(person_id) is None:
+        raise web.HTTPNotFound(text="pessoa não encontrada")
+    return web.json_response(db.matches(person_id))
+
+
 # ---------------------------------------------------------------- portaria
 
 
@@ -844,6 +1069,7 @@ def create_app(cfg: Config, enable_push: bool = True) -> web.Application:
         app[NOTIFIER] = notifier = Notifier(store, cfg.push_contact, cfg.notify_cooldown, cfg.notify_channels, approved_only=cfg.device_approval)
     app[ALARMS] = AlarmListener(cfg, store, bus, notifier)
     app[PORTEIRO] = Porteiro(cfg, store, bus, notifier)
+    app[PESSOAS] = Pessoas(store, cfg.data_dir)
     app.cleanup_ctx.append(_lifecycle)
 
     r = app.router
@@ -880,5 +1106,25 @@ def create_app(cfg: Config, enable_push: bool = True) -> web.Application:
     r.add_post("/api/portaria/check", api_portaria_check)
     r.add_get("/api/portaria/photos/{id}.jpg", api_portaria_photo)
     r.add_get(TALK_PATH, api_portaria_conversa)
+    r.add_get("/api/pessoas", api_pessoas)
+    r.add_post("/api/pessoas/buscas", api_pessoas_scan_create)
+    r.add_get("/api/pessoas/buscas/{id}", api_pessoas_scan)
+    r.add_get("/api/pessoas/buscas/{id}/linha", api_pessoas_scan_timeline)
+    r.add_post("/api/pessoas/buscas/{id}/parar", api_pessoas_scan_stop)
+    r.add_post("/api/pessoas/buscas/{id}/apagar", api_pessoas_scan_delete)
+    r.add_get("/api/pessoas/buscas/{id}/passagens", api_pessoas_passages)
+    r.add_get("/api/pessoas/passagens/{id}", api_pessoas_passage)
+    r.add_get("/api/pessoas/passagens/{id}/video.mp4", api_pessoas_passage_video)
+    r.add_get("/api/pessoas/passagens/{id}/parecidos", api_pessoas_similar)
+    r.add_post("/api/pessoas/passagens/{id}/procurada", api_pessoas_passage_person)
+    r.add_get("/api/pessoas/passagens/{id}/{kind}.jpg", api_pessoas_passage_file)
+    r.add_post("/api/pessoas/procuradas", api_pessoas_person_create)
+    r.add_get("/api/pessoas/procuradas/{id}", api_pessoas_person)
+    r.add_post("/api/pessoas/procuradas/{id}", api_pessoas_person_rename)
+    r.add_post("/api/pessoas/procuradas/{id}/apagar", api_pessoas_person_delete)
+    r.add_post("/api/pessoas/procuradas/{id}/fotos", api_pessoas_photo_upload)
+    r.add_get("/api/pessoas/procuradas/{id}/momentos", api_pessoas_matches)
+    r.add_get("/api/pessoas/fotos/{id}.jpg", api_pessoas_photo)
+    r.add_post("/api/pessoas/fotos/{id}/apagar", api_pessoas_photo_delete)
     r.add_get("/live/{tail:.+}", live_proxy)
     return app

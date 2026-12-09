@@ -1,4 +1,4 @@
-"""Linha de comando: `python -m zoio serve | go2rtc-config ARQUIVO | check | aparelhos | portao`."""
+"""Linha de comando: `python -m zoio serve | go2rtc-config ARQUIVO | check | aparelhos | portao | pessoas`."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from . import clips, config, devices, dvrip, esphome, go2rtc
 from .alarms import EventBus
 from .app import create_app
 from .esphome import EspHomeError
+from .pessoas import CANCELLING, RUNNING, Pessoas, PessoasError
 from .porteiro import GateError, Porteiro
 from .store import Store
 from .xmstream import Demuxer
@@ -233,6 +234,89 @@ def manage_porteiro(cfg: config.Config, action: str, door: str | None, seconds: 
     return asyncio.run(run())
 
 
+def _size(n: int) -> str:
+    return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB"
+
+
+def manage_pessoas(cfg: config.Config, args) -> int:
+    """Busca de pessoas nas gravações pela linha de comando (o serviço zoio-pessoas faz o trabalho)."""
+    action = args.acao
+    if action == "worker":
+        from .analise import run_worker  # numpy e ONNX só aqui: o servidor não carrega
+
+        run_worker(cfg)
+        return 0
+    if action == "testar":
+        from .analise import self_test
+
+        return self_test(cfg)
+    store = Store(cfg.data_dir / "zoio.db")
+    db = Pessoas(store, cfg.data_dir)
+    try:
+        worker = db.worker_status()
+        if action == "buscar":
+            if not (args.cameras and args.inicio and args.fim):
+                print('Use: sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"', file=sys.stderr)
+                return 2
+            cams = [int(x) for x in args.cameras.replace(" ", "").split(",") if x]
+            unknown = [c for c in cams if cfg.camera(c) is None]
+            if unknown:
+                print(f"Câmera desconhecida: {', '.join(map(str, unknown))}", file=sys.stderr)
+                return 2
+            scan = db.create_scan(cams, args.inicio, args.fim, args.minimo, by="Pi")
+            print(f"Busca {scan['id']} na fila: câmeras {', '.join(map(str, scan['cameras']))}, de {scan['begin']} a {scan['end']} (fica quem parou {scan['min_stay']} s ou mais).")
+            if not worker["online"]:
+                print("Atenção: o serviço zoio-pessoas não está rodando. Veja: sudo systemctl status zoio-pessoas", file=sys.stderr)
+            print(f"Acompanhe com: sudo zoio pessoas estado {scan['id']}  (ou no app, aba Pessoas)")
+            return 0
+        if action == "estado":
+            state = "rodando" if worker["online"] else "PARADO (sudo systemctl status zoio-pessoas)"
+            print(f"Serviço de análise: {state}" + (f", sem rostos (falta {', '.join(worker['missing'])})" if worker.get("missing") else ""))
+            scans = [db.scan(args.busca)] if args.busca else db.scans(10)
+            for scan in scans:
+                if scan is None:
+                    print("Busca não encontrada.", file=sys.stderr)
+                    return 1
+                d = scan["detail"] or {}
+                pct = f" {scan['progress'] * 100:.0f}%" if scan["state"] in (RUNNING, CANCELLING) else ""
+                eta = f", faltam ~{d.get('eta_text')}" if scan["state"] == RUNNING and d.get("eta") else ""
+                print(f"#{scan['id']} {scan['state']}{pct}{eta} · câmeras {','.join(map(str, scan['cameras']))} · {scan['begin'][:16]} a {scan['end'][:16]} · {scan['stayed']} ficaram, {scan['total']} passagens")
+                for cam, c in (d.get("cameras") or {}).items():
+                    extra = f", até {c['until'][11:16]}" if c.get("until") else ""
+                    gb = f", baixado {_size(c['received'])} de {_size(c['bytes'])}" if c.get("bytes") else ""
+                    print(f"    câmera {cam}: {c['state']}{extra}{gb}" + (f" · erros: {'; '.join(c['errors'])}" if c.get("errors") else ""))
+                if scan.get("error"):
+                    print(f"    erro: {scan['error']}")
+            if not scans:
+                print("Nenhuma busca ainda.")
+            return 0
+        if action == "resultado":
+            if not args.busca or db.scan(args.busca) is None:
+                print("Informe o número da busca (veja com: sudo zoio pessoas estado).", file=sys.stderr)
+                return 2
+            items = db.passages(args.busca, "todas" if args.todas else "paradas", limit=1000)
+            if not items:
+                print("Nenhuma pessoa " + ("encontrada." if args.todas else "parou na frente das câmeras (use --todas para ver quem só passou)."))
+            for p in items:
+                tags = [t for t, ok in (("rosto", p["faces"]), ("vídeo", p["clip"]), ("noite", p["night"]), ("imóvel o tempo todo", p["still"])) if ok]
+                kind = "ficou" if p["stayed"] and not p["still"] else "passou"
+                print(f"{p['begin']}  câmera {p['camera']}  {kind} {p['seconds']:.0f} s" + (f"  ({', '.join(tags)})" if tags else ""))
+            return 0
+        if action == "parar":
+            if not args.busca:
+                print("Informe o número da busca.", file=sys.stderr)
+                return 2
+            scan = db.cancel_scan(args.busca)
+            print(f"Busca {scan['id']}: {scan['state']}.")
+            return 0
+    except PessoasError as exc:
+        print(f"Erro: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    return 2
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="zoio")
     parser.add_argument("--env", help="arquivo de configuração (padrão: /etc/zoio/zoio.env)")
@@ -252,6 +336,14 @@ def main() -> None:
     pt.add_argument("acao", choices=["chave", "testar", "abrir", "acionar", "radio"])
     pt.add_argument("porta", nargs="?", help="com 'acionar': garagem_1, garagem_2...")
     pt.add_argument("--segundos", type=float, default=60, help="com 'radio': quanto tempo escutar (padrão 60)")
+    pe = sub.add_parser("pessoas", help="pessoas nas gravações: buscar num período, ver o andamento e o resultado")
+    pe.add_argument("acao", choices=["buscar", "estado", "resultado", "parar", "testar", "worker"])
+    pe.add_argument("busca", nargs="?", type=int, help="número da busca (com estado, resultado e parar)")
+    pe.add_argument("--cameras", help="com 'buscar': câmeras separadas por vírgula, ex.: 2,7")
+    pe.add_argument("--inicio", help='com \'buscar\': começo, hora do DVR ("AAAA-MM-DD HH:MM")')
+    pe.add_argument("--fim", help='com \'buscar\': fim ("AAAA-MM-DD HH:MM")')
+    pe.add_argument("--minimo", type=int, default=15, help="com 'buscar': segundos parado para contar como 'ficou' (padrão 15)")
+    pe.add_argument("--todas", action="store_true", help="com 'resultado': mostra também quem só passou")
     args = parser.parse_args()
 
     if args.cmd == "portao" and args.acao == "chave":  # não precisa da configuração
@@ -273,6 +365,8 @@ def main() -> None:
         sys.exit(manage_devices(cfg, args.acao, args.codigo, args.comum, args.nao))
     elif args.cmd == "portao":
         sys.exit(manage_porteiro(cfg, args.acao, args.porta, args.segundos))
+    elif args.cmd == "pessoas":
+        sys.exit(manage_pessoas(cfg, args))
 
 
 if __name__ == "__main__":

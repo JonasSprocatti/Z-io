@@ -4,7 +4,7 @@
 
 | Restrição | Consequência |
 |---|---|
-| Raspberry Pi 3B (4 núcleos ARM fracos, 1 GB de RAM) | Nada de recodificar vídeo nem de análise de imagem no Pi. Só repasse e remux. |
+| Raspberry Pi 3B (4 núcleos ARM fracos, 1 GB de RAM) | Nada de recodificar vídeo no Pi: só repasse e remux. A única análise de imagem (busca de pessoas) olha só os quadros completos das gravações, num serviço separado com prioridade baixa. |
 | DVR Xiongmai AHB8004R-MH-NVT, firmware V4.03 | RTSP na porta 554 para o ao vivo. DVRIP na porta 34567 para gravações e alarmes (testado em 26/10/2026). |
 | Tudo em H.265 hoje | O ao vivo depende de o navegador tocar H.265. A recomendação é passar o fluxo secundário para H.264. |
 | Acesso fora de casa só para aparelhos autorizados | Tailscale. Nenhuma porta aberta no roteador, e a nuvem XMEye fica de fora do app. |
@@ -24,6 +24,11 @@ Servidor Python (aiohttp) com quatro papéis:
 2. **Proxy do ao vivo.** `/live/*` repassa ao go2rtc só o player (`video-stream.js`), o WebSocket e o HLS, e só para os fluxos conhecidos (`camN` e `camN_sub`). A API de administração do go2rtc, que permite criar fontes novas e até rodar comandos, nunca fica acessível.
 3. **Gravações** (`clips.py`, `dvrip.py`, `xmstream.py`). Busca com `OPFileQuery` (paginada, 64 por vez) e download com `OPPlayBack`/`DownloadStart`. O fluxo privado da Xiongmai (quadros `00 00 01 FC/FD/FA/F9`) é desmontado em Annex B, e o ffmpeg faz o remux para MP4 (`-c copy`, com `hvc1` para o Safari tocar H.265). Um download por vez, com progresso, e cache em disco com limite (`ZOIO_CACHE_MAX_MB`).
 4. **Alertas** (`alarms.py`, `push.py`). Uma conexão DVRIP fica permanentemente inscrita nos alarmes (`AlarmSet` 1500 → `AlarmInfo` 1504), com keepalive e reconexão automática. O DVR repete "Start" enquanto há movimento, e só as transições são gravadas no SQLite (retenção de 30 dias). As telas abertas recebem os eventos por SSE (`/api/events/stream`). As notificações usam Web Push (RFC 8291/8292) implementado direto com `cryptography`: o conteúdo vai cifrado, o serviço de push da Apple ou do Google só entrega, e o Pi só faz conexões de saída. Há um intervalo mínimo por câmera (`ZOIO_NOTIFY_COOLDOWN`).
+
+### zoio-pessoas (`zoio-pessoas.service`)
+Serviço separado que procura pessoas nas gravações (`analise.py`, `visao.py`). O app não carrega nada dele: os dois conversam só pelo SQLite. O app cria a busca (`buscas`, estado "na fila") e lê o andamento e o resultado (`passagens`, `rostos`, `procuradas`, `fotos`); o serviço pega a próxima busca, escreve o andamento a cada 2 s e avisa que está vivo a cada 15 s (chave `pessoas_worker`). As imagens e os vídeos ficam em `/var/lib/zoio/pessoas/`.
+
+Para cada câmera, ele lista os arquivos do período, baixa um por vez com fila limitada (`dvrip.download(max_chunks=...)`: o TCP segura o DVR quando a análise fica para trás), lê a hora gravada em cada quadro I (`xmstream.Demuxer.frames`), guarda o vídeo sem recodificar num rolo de pedaços de 30 s e decodifica só os quadros I com o PyAV. Um filtro de movimento barato decide quando rodar o YOLO26n; um acompanhamento simples (sobreposição, distância, tamanho e cor da roupa) junta as detecções em passagens. Rostos: YuNet na cabeça recortada da imagem original, alinhamento pelos 5 pontos e SFace (128 números). Para quem parou, o vídeo da visita sai do rolo por remux do ffmpeg. Modelos com o ONNX Runtime na CPU, 3 threads (`ZOIO_PESSOAS_THREADS`); systemd com `Nice=15`, `CPUWeight=20`, `IOWeight=20` e `MemoryMax=600M`. Detalhes em [pessoas.md](pessoas.md).
 
 ### Tailscale serve
 Publica `https://<pi>.<tailnet>.ts.net` → `http://127.0.0.1:8080`, com certificado válido (necessário para PWA, service worker e Web Push) e o cabeçalho `Tailscale-User-Login`, que o Zóio confere quando `ZOIO_ALLOWED_USERS` está definido.
@@ -59,6 +64,7 @@ A conversa usa o WebSocket `GET /api/portaria/conversa`: o app manda o desafio a
 - Content-Security-Policy restrita: só scripts do próprio Zóio, sem iframes nem objetos, e conexões só com o próprio endereço.
 - Pedidos com `Origin` de outro site são recusados (CSRF e WebSocket entre origens).
 - Os nomes de arquivo e os horários das gravações são validados. O id do clipe é um hash, e o caminho nunca vem do cliente.
+- A busca de pessoas é só para aparelhos administradores. As fotos enviadas passam por limite de tamanho (8 MB) e conferência do formato (JPEG ou PNG); os caminhos dos arquivos são sempre montados pelo servidor a partir de números.
 - Os serviços rodam como o usuário `zoio`, com `ProtectSystem=strict`, `ProtectHome` e `NoNewPrivileges`.
 - A senha do DVR fica só em `/etc/zoio/zoio.env` (root:zoio 640) e no `go2rtc.yaml` gerado em `/var/lib/zoio` (600).
 - Limitação conhecida: a URL RTSP da Xiongmai leva a senha em texto puro na rede local (é o próprio formato do DVR). Evite `&` e `#` na senha do DVR.
@@ -68,7 +74,8 @@ A conversa usa o WebSocket `GET /api/portaria/conversa`: o app manda o desafio a
 - go2rtc: repasse puro, perto de 1–3% de CPU por fluxo. Só puxa do DVR o que alguém está assistindo, e o player para quando a câmera sai da tela.
 - zoio: menos de 60 MB de RAM, CPU desprezível em repouso.
 - ffmpeg: só durante o remux de um clipe (segundos, sem recodificar).
-- Rede: 8 fluxos secundários somam cerca de 1–2 Mbit/s. Um principal fica em torno de 1–2 Mbit/s.
+- zoio-pessoas: parado quando não há busca. Durante uma busca, até 3 núcleos com prioridade baixa e algumas centenas de MB de RAM (teto de 600 MB); o detector leva perto de meio segundo por quadro analisado no Pi 3B.
+- Rede: 8 fluxos secundários somam cerca de 1–2 Mbit/s. Um principal fica em torno de 1–2 Mbit/s. Uma busca de pessoas baixa as gravações o mais rápido que o DVR e o Wi-Fi deixam (~1 MB/s).
 
 ## Próximos passos
 
