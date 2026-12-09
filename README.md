@@ -1,6 +1,6 @@
 # Zóio
 
-O Zóio é o app para olhar as câmeras de casa e cuidar do portão. Ele mostra as câmeras ao vivo em grade, toca as gravações que já estão no DVR, avisa no celular quando há movimento e, com uma plaquinha ESP32 no portão, vira porteiro: campainha no celular, conversa com quem está lá fora, abrir o portão e abrir ou fechar as garagens.
+O Zóio é o app para olhar as câmeras de casa e cuidar do portão. Ele mostra as câmeras ao vivo em grade, toca as gravações que já estão no DVR, avisa no celular quando há movimento, procura nas gravações quem parou na frente de casa (e uma pessoa pelas fotos dela) e, com uma plaquinha ESP32 no portão, vira porteiro: campainha no celular, conversa com quem está lá fora, abrir o portão e abrir ou fechar as garagens.
 
 Tudo roda num Raspberry Pi 3B ao lado do DVR. Fora de casa, o acesso é só pela VPN (Tailscale) e só para aparelhos aprovados um a um. Nenhuma porta fica aberta no roteador e nada passa pela nuvem do DVR.
 
@@ -25,6 +25,7 @@ Funciona no Android, no iPhone, no computador e em qualquer navegador, porque é
 - [Aparelhos autorizados](#aparelhos-autorizados)
 - [Usando o app](#usando-o-app)
 - [Notificações](#notificações)
+- [Pessoas nas gravações](#pessoas-nas-gravações)
 - [Porteiro do Zóio (portão, campainha e garagens)](#porteiro-do-zóio-portão-campainha-e-garagens)
 - [Caixa do porteiro (impressão 3D)](#caixa-do-porteiro-impressão-3d)
 - [Linha de comando no Pi](#linha-de-comando-no-pi)
@@ -44,6 +45,7 @@ Funciona no Android, no iPhone, no computador e em qualquer navegador, porque é
 | **Gravações** | Escolhe a câmera e o dia, vê os trechos com movimento marcados, assiste no app ou baixa o MP4. Os vídeos continuam no HD do DVR. |
 | **Alertas** | Histórico de 30 dias de movimento, campainha, portão e garagens, com atalho para a gravação ou foto do momento. |
 | **Notificações** | Push no celular a cada movimento (com intervalo mínimo por câmera) e aviso urgente quando tocam a campainha. |
+| **Pessoas nas gravações** | Procura num período quem parou na frente das câmeras, com horário, tempo parado, foto, rosto e vídeo curto. Também acha os momentos em que uma pessoa aparece, a partir de fotos dela. |
 | **Aparelhos autorizados** | Cada celular ou computador precisa ser aprovado. Dá para revogar qualquer um na hora. |
 | **Câmeras** | Renomear e esconder canais vazios pelo próprio app. |
 | **Portaria** | Campainha no celular, conversa "segure para falar", abrir o portão e abrir, fechar ou parar as duas garagens. |
@@ -60,6 +62,7 @@ Funciona no Android, no iPhone, no computador e em qualquer navegador, porque é
                                      ├─ tailscale serve (HTTPS)     └─ DVRIP 34567 (gravações, alarmes)
                                      ├─ zoio      (app, API, alertas, portaria)
                                      ├─ go2rtc    (ao vivo, sem recodificar)
+                                     ├─ zoio-pessoas (procura pessoas nas gravações, prioridade baixa)
                                      │
                                      └──Wi-Fi de casa──► ESP32-S3 no portão (ESPHome)
                                                           ├─ API cifrada 6053 (comandos, campainha, sensores)
@@ -70,6 +73,7 @@ Funciona no Android, no iPhone, no computador e em qualquer navegador, porque é
 - **Imagem 16:9.** O DVR manda a imagem "espremida" (352x240 no secundário, 960x1080 nos canais 1080N). O app estica para 16:9, e os MP4 baixados já saem na proporção certa (`ZOIO_VIDEO_ASPECT`).
 - **Gravações.** O Zóio busca os arquivos no DVR pelo protocolo DVRIP (porta 34567), baixa o trecho escolhido e converte para MP4 com o ffmpeg, sem recodificar. Os vídeos ficam num cache no Pi com limite de espaço.
 - **Alertas.** O Zóio fica inscrito nos alarmes de movimento do próprio DVR. Cada alerta aparece na hora nas telas abertas e vira uma notificação push cifrada de ponta a ponta.
+- **Pessoas.** Um serviço separado, com prioridade baixa, baixa as gravações do período pelo DVRIP e olha só os quadros completos (um a cada ~2 s): detector de pessoas (YOLO26n), acompanhamento de cada pessoa, rosto (YuNet e SFace) e cor da roupa, tudo no próprio Pi com o ONNX Runtime. Nada vai para a nuvem.
 - **Portaria.** O Zóio mantém uma conexão sempre aberta com a placa do portão pela API nativa do ESPHome, cifrada. Durante uma conversa, o áudio vai do celular ao Pi pelo WebSocket e do Pi à placa por UDP cifrado.
 - **Banco de dados.** Aparelhos, sessões, alertas e ajustes ficam num SQLite em `/var/lib/zoio`.
 
@@ -125,15 +129,16 @@ O instalador pode rodar de novo a qualquer momento: ele não apaga a configuraç
 
 1. instala ffmpeg e as dependências pelo apt;
 2. cria o usuário de serviço `zoio`, o `/etc/zoio/zoio.env` (a partir de [`deploy/zoio.env.example`](deploy/zoio.env.example)) e o `/var/lib/zoio`;
-3. baixa o go2rtc para a arquitetura do Pi;
-4. instala o atalho `sudo zoio ...` e liga os serviços `zoio` e `zoio-go2rtc` no systemd;
-5. publica o app com `tailscale serve`, só para a sua rede Tailscale.
+3. instala as bibliotecas da busca de pessoas (versões fixas, pacotes prontos) e baixa o modelo de rostos, conferindo o SHA-256;
+4. baixa o go2rtc para a arquitetura do Pi;
+5. instala o atalho `sudo zoio ...` e liga os serviços `zoio`, `zoio-go2rtc` e `zoio-pessoas` no systemd;
+6. publica o app com `tailscale serve`, só para a sua rede Tailscale.
 
 Se existir `~/.zoio-dvr.env` com `DVR_USER` e `DVR_PASS`, o instalador copia o usuário e a senha de lá.
 
 ## Configuração (`zoio.env`)
 
-Fica em `/etc/zoio/zoio.env`, legível só pelo serviço. Depois de mudar, rode `sudo systemctl restart zoio-go2rtc zoio`. O exemplo comentado está em [`deploy/zoio.env.example`](deploy/zoio.env.example).
+Fica em `/etc/zoio/zoio.env`, legível só pelo serviço. Depois de mudar, rode `sudo systemctl restart zoio-go2rtc zoio zoio-pessoas`. O exemplo comentado está em [`deploy/zoio.env.example`](deploy/zoio.env.example).
 
 | Variável | Para quê | Padrão |
 |---|---|---|
@@ -150,6 +155,8 @@ Fica em `/etc/zoio/zoio.env`, legível só pelo serviço. Depois de mudar, rode 
 | `ZOIO_NOTIFY_COOLDOWN` | Segundos entre duas notificações da mesma câmera | `300` |
 | `ZOIO_VIDEO_ASPECT` | Proporção da imagem; `original` mostra como o DVR manda | `16:9` |
 | `ZOIO_CACHE_MAX_MB` | Espaço máximo dos vídeos baixados (os mais antigos saem primeiro) | `2048` |
+| `ZOIO_PESSOAS_THREADS` | Núcleos do processador que a busca de pessoas usa | `3` |
+| `ZOIO_PESSOAS_MAX_MB` | Espaço máximo dos vídeos das buscas de pessoas (os das buscas mais antigas saem primeiro) | `3000` |
 | `ZOIO_PUSH_CONTACT` | Contato enviado aos serviços de push | `mailto:zoio@localhost` |
 | `ZOIO_LISTEN`, `ZOIO_DATA_DIR` | Endereço do servidor e pasta de dados | `127.0.0.1:8080`, `/var/lib/zoio` |
 | `ZOIO_GATE_*`, `ZOIO_GARAGE_*`, `ZOIO_BELL_NAMES` | Portaria, veja [Configurar no Zóio](#3-configurar-no-zóio) | |
@@ -193,11 +200,12 @@ Bom saber:
 
 ## Usando o app
 
-O app tem quatro abas embaixo e, nos aparelhos com permissão, o botão **Portaria** no topo.
+O app tem quatro abas embaixo (cinco nos administradores) e, nos aparelhos com permissão, o botão **Portaria** no topo.
 
 - **Ao vivo:** toque numa câmera para abrir em tela cheia no fluxo principal. O botão de tela cheia ocupa a tela toda (no celular deitado, a imagem preenche a largura). Os botões 1 a 4 no topo mudam quantas câmeras aparecem por linha. Uma borda vermelha indica movimento naquele momento.
 - **Gravações:** escolha a câmera e o dia. Os trechos com movimento aparecem marcados. **Assistir** baixa o trecho do DVR (a cerca de 1 MB/s) e toca no app, com a barra de progresso. Também dá para baixar o MP4.
 - **Alertas:** histórico dos últimos 30 dias. Movimento leva à gravação; campainha, portão, garagens e conversas mostram quem fez e a foto do momento.
+- **Pessoas** (administradores): procura pessoas num período e por fotos. Veja [Pessoas nas gravações](#pessoas-nas-gravações).
 - **Ajustes:**
   - **Notificações:** ativa neste aparelho, escolhe quais câmeras avisam e manda uma notificação de teste.
   - **Câmeras** (administradores): renomeia cada câmera e esconde canais sem câmera. Vale para todos os aparelhos na hora. Uma câmera oculta some do ao vivo, das gravações e dos alertas, e não notifica; **Mostrar** traz de volta. Apagar o nome volta ao do `zoio.env`.
@@ -212,6 +220,21 @@ O app tem quatro abas embaixo e, nos aparelhos com permissão, o botão **Portar
 - **Android:** use o Chrome. As notificações usam o serviço de push do Google, então o Google Play Services precisa poder usar dados em segundo plano, sem restrição de bateria. Se aparecer "Registration failed - push service error", confira isso e se um VPN ou bloqueador de anúncios não está barrando o Google (`mtalk.google.com`). O app tenta de novo sozinho e explica o erro.
 - O conteúdo das notificações vai cifrado de ponta a ponta (Web Push, RFC 8291). O serviço da Apple ou do Google só entrega, e o Pi só faz conexões de saída.
 - Movimento respeita o intervalo de `ZOIO_NOTIFY_COOLDOWN` por câmera. A campainha é urgente: vibra, fica na tela até ser tocada e abre a portaria já no portão.
+
+## Pessoas nas gravações
+
+Na aba **Pessoas** (só administradores), escolha as câmeras e um período: o Pi baixa as gravações do DVR, procura pessoas e separa quem **parou** na frente da câmera de quem só passou. Cada passagem tem horário, tempo parado, foto, o rosto quando deu para ver e um vídeo curto da visita, além de atalhos para **Parecidos** (a mesma pessoa em outros horários) e para a gravação inteira.
+
+Em **Procurar por foto**, cadastre uma pessoa e mande fotos dela: o Zóio mostra os momentos, em todas as buscas já feitas, em que ela aparece, pelo rosto ou, sem rosto, pela cor da roupa.
+
+Exemplo (entrega que os Correios dizem ter feito em 08/12 entre 11h40 e 20h43, câmeras 2 e 7):
+
+```bash
+sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"
+sudo zoio pessoas estado
+```
+
+Tudo roda no Pi, no serviço `zoio-pessoas`, com prioridade baixa para não atrapalhar o ao vivo. O que mais demora é baixar as gravações do DVR (perto de 1 MB/s pelo Wi-Fi), e o app mostra a previsão. Rosto só sai quando a pessoa chega perto da câmera; à noite, com o infravermelho, a cor da roupa não serve. O guia completo, com limites e funcionamento, está em [docs/pessoas.md](docs/pessoas.md).
 
 ## Porteiro do Zóio (portão, campainha e garagens)
 
@@ -330,12 +353,18 @@ O atalho `sudo zoio` roda os comandos como o usuário do serviço:
 | `sudo zoio portao abrir` | Abre o portão |
 | `sudo zoio portao acionar garagem_N` | Um pulso na botoeira da garagem |
 | `sudo zoio portao radio [--segundos N]` | Mostra os códigos de 433 MHz que a placa escuta |
+| `sudo zoio pessoas buscar --cameras 2,7 --inicio "AAAA-MM-DD HH:MM" --fim "..."` | Procura pessoas num período (`--minimo N`: segundos para contar como "parou") |
+| `sudo zoio pessoas estado [N]` | Andamento das buscas |
+| `sudo zoio pessoas resultado N [--todas]` | Quem parou (ou todo mundo) na busca N |
+| `sudo zoio pessoas parar N` | Cancela a busca N |
+| `sudo zoio pessoas testar` | Carrega os modelos e mede a velocidade no Pi |
 
-Os serviços são `zoio` e `zoio-go2rtc`:
+Os serviços são `zoio`, `zoio-go2rtc` e `zoio-pessoas`:
 
 ```bash
-systemctl status zoio zoio-go2rtc
+systemctl status zoio zoio-go2rtc zoio-pessoas
 journalctl -u zoio -f          # log do Zóio ao vivo
+journalctl -u zoio-pessoas -f  # log da busca de pessoas
 ```
 
 ## Atualizar
@@ -363,6 +392,7 @@ O app nos aparelhos se atualiza sozinho na próxima vez que for aberto. A versã
 | "A placa recusou a chave" | `ZOIO_GATE_KEY` diferente do `api_key` do `secrets.yaml` gravado. |
 | Conversa picotando | Wi-Fi fraco no portão (veja em **Ajustes › Servidor**; bom a partir de -65 dBm). Vale um repetidor perto do portão. |
 | Voz baixa ou estourada | Ajuste `ganho_microfone` no topo do `porteiro.yaml` e grave de novo. |
+| Busca de pessoas parada na fila | O serviço `zoio-pessoas` não está rodando: `sudo systemctl status zoio-pessoas`. Mais em [docs/pessoas.md](docs/pessoas.md#problemas-comuns). |
 
 ## Segurança
 
@@ -380,11 +410,11 @@ Mais em [docs/arquitetura.md](docs/arquitetura.md#segurança) e [docs/porteiro.m
 
 ```bash
 cd server
-pip install -e '.[test]'
+pip install -e '.[test,pessoas]'
 pytest
 ```
 
-Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos e a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto).
+Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
 
 No GitHub rodam dois fluxos: [`testes`](.github/workflows/testes.yml) (pytest no Python 3.10 e 3.12, mais a sintaxe do instalador) e [`firmware`](.github/workflows/firmware.yml) (compila o firmware do porteiro nas variantes com fio e com rádio).
 
@@ -392,7 +422,7 @@ Para rodar o servidor localmente, aponte para um arquivo de configuração: `pyt
 
 Ao mudar o app (`server/zoio/web/`), suba a versão em `server/zoio/__init__.py` e em `server/pyproject.toml`. O CSS e o JS são servidos com `?v=<versão>`, e é isso que faz os celulares pegarem a versão nova.
 
-O Zóio usa só `aiohttp` e `cryptography`, nas versões do apt do Pi (Python 3.10, aiohttp 3.8, cryptography 3.4). Web Push, a API do ESPHome e o DVRIP foram implementados direto, sem bibliotecas que não compilam no Pi.
+O servidor usa só `aiohttp` e `cryptography`, nas versões do apt do Pi (Python 3.10, aiohttp 3.8, cryptography 3.4). Web Push, a API do ESPHome e o DVRIP foram implementados direto, sem bibliotecas que não compilam no Pi. Só o serviço `zoio-pessoas` usa `numpy`, `onnxruntime`, `av` (PyAV) e `pillow`, em versões fixas no instalador e sempre de pacotes prontos (nada compila no Pi).
 
 ## Organização do repositório
 
@@ -408,19 +438,24 @@ server/zoio/            servidor (Python, aiohttp)
   esphome.py            API nativa do ESPHome (Noise)
   porteiro.py           portaria: portas, campainhas, regras, fotos
   conversa.py           conversa com o portão (WebSocket ↔ UDP)
+  pessoas.py            busca de pessoas: tabelas, comparação de rostos e roupa (leve, usado pelo app)
+  analise.py            serviço zoio-pessoas: download, análise, acompanhamento, vídeos
+  visao.py              modelos (pessoas, rostos, roupa) com o ONNX Runtime
+  modelos/              YOLO26n e YuNet (o SFace o instalador baixa); licenças no LEIA-ME
   store.py              SQLite
   web/                  o app (PWA): index.html, app.js, app.css, sw.js
 server/tests/           testes e simuladores
 deploy/                 instalador, serviços do systemd, zoio.env de exemplo
 deploy/esphome/         firmware da placa do porteiro
 hardware/caixa-porteiro caixa 3D (OpenSCAD e STLs)
-docs/                   arquitetura, porteiro, acesso remoto e imagens
+docs/                   arquitetura, porteiro, pessoas, acesso remoto e imagens
 ```
 
 ## Documentação detalhada
 
 - [docs/arquitetura.md](docs/arquitetura.md): componentes, aprovação de aparelhos, segurança e uso de recursos no Pi.
 - [docs/porteiro.md](docs/porteiro.md): o porteiro inteiro, de peças e ligação ao protocolo com a placa e à conversa.
+- [docs/pessoas.md](docs/pessoas.md): busca de pessoas nas gravações e por foto, do uso no app aos limites e ao funcionamento por dentro.
 - [docs/acesso-remoto.md](docs/acesso-remoto.md): Tailscale, WireGuard próprio e Headscale.
 - [hardware/caixa-porteiro/README.md](hardware/caixa-porteiro/README.md): impressão e montagem da caixa.
 

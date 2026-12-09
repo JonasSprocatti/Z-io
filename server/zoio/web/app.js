@@ -338,7 +338,7 @@ async function searchRecordings() {
 }
 
 let clipPoll = null;
-async function openClip(item) {
+async function openClip(item, startAt = 0) {
   clearTimeout(clipPoll);
   const box = $('#player');
   const status = $('#player-status');
@@ -365,6 +365,7 @@ async function openClip(item) {
     if (job.state === 'pronto') {
       status.querySelector('.progress')?.remove();
       video.src = job.url;
+      if (startAt) video.addEventListener('loadedmetadata', () => { video.currentTime = Math.min(startAt, video.duration || startAt); }, { once: true });
       $('#player-box').hidden = false;
       link.href = `${job.url}?download=1`;
       link.hidden = false;
@@ -1196,6 +1197,551 @@ async function updateStatus() {
   }
 }
 
+// ------------------------------------------------------------------ pessoas nas gravações
+
+const ppl = { scan: null, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
+const isAdmin = () => Boolean(state.config?.device?.admin);
+const RUNNING = new Set(['na fila', 'rodando', 'cancelando']);
+const SCAN_LABEL = { 'na fila': 'Na fila', rodando: 'Analisando', cancelando: 'Parando…', pronta: 'Pronta', cancelada: 'Parada', erro: 'Erro' };
+const CAM_STATE = { 'na fila': 'na fila', listando: 'listando as gravações', analisando: 'analisando', pronta: 'pronta', erro: 'erro' };
+const inputTime = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const dvrToDate = (t) => new Date(t.replace(' ', 'T'));
+const dayMonth = (t) => `${t.slice(8, 10)}/${t.slice(5, 7)}`;
+const shortWhen = (t) => `${dayMonth(t)} ${t.slice(11, 16)}`;
+const gb = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1).replace('.', ',')} GB` : `${Math.round(bytes / 1e6)} MB`);
+function dur(s) {
+  s = Math.round(s);
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return s % 60 ? `${m} min ${pad(s % 60)} s` : `${m} min`;
+  return `${Math.floor(m / 60)}h${pad(m % 60)}`;
+}
+function period(begin, end) {
+  return begin.slice(0, 10) === end.slice(0, 10) ? `${dayMonth(begin)}, ${begin.slice(11, 16)} às ${end.slice(11, 16)}` : `${shortWhen(begin)} a ${shortWhen(end)}`;
+}
+
+async function renderPeople(path, params) {
+  clearTimeout(ppl.timer);
+  clearTimeout(ppl.personTimer);
+  const [, sub, raw] = path.split('/');
+  for (const id of ['ppl-home', 'ppl-scan', 'ppl-person']) $(`#${id}`).hidden = true;
+  if (!isAdmin()) {
+    $('#ppl-worker').hidden = false;
+    $('#ppl-worker').textContent = 'Só um aparelho administrador usa a busca de pessoas.';
+    return;
+  }
+  if (sub === 'busca') return openScan(Number(raw));
+  if (sub === 'pessoa') return openPerson(Number(raw));
+  $('#ppl-home').hidden = false;
+  fillScanForm(params);
+  return loadPeopleHome();
+}
+
+function fillScanForm(params) {
+  const chosen = new Set((params.get('cams') ?? store.get('pplCams', []).join(',')).split(',').filter(Boolean).map(Number));
+  $('#ppl-cams').replaceChildren(...state.cameras.map((c) => el('label', {},
+    el('input', { type: 'checkbox', value: c.number, checked: chosen.has(c.number) }), c.name)));
+  const now = new Date();
+  now.setSeconds(0, 0);
+  if (params.get('inicio')) $('#ppl-begin').value = params.get('inicio');
+  else if (!$('#ppl-begin').value) $('#ppl-begin').value = inputTime(new Date(now - 3 * 3600e3));
+  if (params.get('fim')) $('#ppl-end').value = params.get('fim');
+  else if (!$('#ppl-end').value) $('#ppl-end').value = inputTime(now);
+  if (params.get('minimo')) $('#ppl-min').value = params.get('minimo');
+  updateEstimate();
+}
+
+function scanFormValues() {
+  const cameras = [...document.querySelectorAll('#ppl-cams input:checked')].map((i) => Number(i.value));
+  const begin = $('#ppl-begin').value;
+  const end = $('#ppl-end').value;
+  return { cameras, begin, end, min_stay: Number($('#ppl-min').value) };
+}
+
+function updateEstimate() {
+  const v = scanFormValues();
+  const hours = (new Date(v.end) - new Date(v.begin)) / 3600e3;
+  const out = $('#ppl-estimate');
+  if (!v.cameras.length) { out.textContent = 'Escolha as câmeras que mostram o lugar.'; return; }
+  if (!(hours > 0)) { out.textContent = 'O fim precisa ser depois do começo.'; return; }
+  const total = hours * v.cameras.length;
+  out.textContent = `${dur(hours * 3600)} × ${v.cameras.length} câmera${v.cameras.length > 1 ? 's' : ''} = ${dur(total * 3600)} de gravação para analisar. A previsão de quanto falta aparece depois de alguns minutos.`;
+}
+
+async function createScan(e) {
+  e.preventDefault();
+  const v = scanFormValues();
+  if (!v.cameras.length) { toast('Escolha pelo menos uma câmera.'); return; }
+  store.set('pplCams', v.cameras);
+  try {
+    const scan = await api('/api/pessoas/buscas', { method: 'POST', body: { ...v, begin: v.begin.replace('T', ' '), end: v.end.replace('T', ' ') } });
+    location.hash = `#pessoas/busca/${scan.id}`;
+  } catch (err) {
+    toast(err.message, 5000);
+  }
+}
+
+function renderWorker(w) {
+  const box = $('#ppl-worker');
+  let text = '';
+  if (!w.online) text = 'O serviço de análise do Pi (zoio-pessoas) não está rodando, então as buscas ficam na fila. Atualize o Zóio no Pi (sudo ./deploy/install.sh) ou veja o que houve com: sudo systemctl status zoio-pessoas';
+  else if (w.error) text = `Serviço de análise com problema: ${w.error}`;
+  else if (!w.faces) text = 'Sem o modelo de rostos no Pi: as buscas acham as pessoas, mas não reconhecem rostos. Rode o instalador de novo (sudo ./deploy/install.sh).';
+  box.textContent = text;
+  box.hidden = !text;
+}
+
+async function loadPeopleHome() {
+  let data;
+  try {
+    data = await api('/api/pessoas');
+  } catch (err) {
+    $('#ppl-scans').replaceChildren(el('li', { class: 'empty' }, `Erro: ${err.message}`));
+    return;
+  }
+  renderWorker(data.worker);
+  ppl.people = data.procuradas;
+  $('#ppl-scans').replaceChildren(...(data.buscas.length ? [el('li', { class: 'list-title' }, 'Buscas'), ...data.buscas.map(scanItem)] : []));
+  renderPeopleList(data.procuradas);
+  if (data.buscas.some((b) => RUNNING.has(b.state))) {
+    ppl.timer = setTimeout(() => { if (currentView === 'people' && !$('#ppl-home').hidden) loadPeopleHome(); }, 8000);
+  }
+}
+
+function scanItem(b) {
+  const running = RUNNING.has(b.state);
+  const pct = Math.round((b.progress || 0) * 100);
+  const found = b.total ? `${b.stayed} parou${b.stayed === 1 ? '' : 'ram'} · ${b.total} pessoa${b.total === 1 ? '' : 's'} no total` : (b.state === 'pronta' ? 'ninguém apareceu' : '');
+  const tone = { pronta: b.stayed ? 'warn' : 'ok', erro: 'bad', cancelada: 'muted' }[b.state] ?? 'info';
+  const bar = running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null;
+  const eta = b.state === 'rodando' ? (b.detail?.eta ? ` · faltam ~${b.detail.eta_text}` : ' · calculando quanto falta…') : '';
+  return el('li', { class: 'clickable', onclick: () => { location.hash = `#pessoas/busca/${b.id}`; } },
+    evIcon('person-search', tone),
+    el('div', { class: 'main' },
+      el('div', {}, `${SCAN_LABEL[b.state] ?? b.state}${b.state === 'rodando' ? ` ${pct}%` : ''}`, found ? el('span', { class: 'muted' }, ` · ${found}`) : null),
+      el('div', { class: 'sub' }, `${b.cameras.map(camName).join(', ')} · ${period(b.begin, b.end)}${eta}`),
+      bar));
+}
+
+function renderPeopleList(people) {
+  const list = $('#ppl-people');
+  if (!people.length) { list.replaceChildren(); return; }
+  list.replaceChildren(...people.map((p) => {
+    const ready = p.photos.filter((f) => f.state === 'pronta').length;
+    const sub = p.photos.length ? `${p.photos.length} foto${p.photos.length > 1 ? 's' : ''}${ready < p.photos.length ? `, ${ready} com rosto` : ''}` : 'sem fotos ainda';
+    return el('li', { class: 'clickable', onclick: () => { location.hash = `#pessoas/pessoa/${p.id}`; } },
+      p.photos.length ? el('img', { class: 'ppl-avatar', src: p.photos[0].url, alt: '', loading: 'lazy' }) : evIcon('person', 'muted'),
+      el('div', { class: 'main' }, el('div', {}, p.name), el('div', { class: 'sub' }, sub)));
+  }));
+}
+
+// ---- uma busca
+
+async function openScan(id, refresh = false) {
+  clearTimeout(ppl.timer);
+  $('#ppl-scan').hidden = false;
+  let scan;
+  try {
+    scan = await api(`/api/pessoas/buscas/${id}`);
+  } catch (err) {
+    $('#ppl-scan-status').replaceChildren(el('p', {}, `Erro: ${err.message}`));
+    return;
+  }
+  if (currentView !== 'people' || $('#ppl-scan').hidden) return;
+  const changed = !refresh || scan.total !== ppl.total || scan.state !== ppl.scan?.state;
+  ppl.scan = scan;
+  ppl.total = scan.total;
+  $('#ppl-scan-title').textContent = period(scan.begin, scan.end);
+  const action = $('#ppl-scan-action');
+  action.textContent = RUNNING.has(scan.state) ? 'Parar' : 'Apagar';
+  action.classList.toggle('danger', !RUNNING.has(scan.state));
+  action.disabled = scan.state === 'cancelando';
+  renderScanStatus(scan);
+  if (!refresh) {
+    const select = $('#ppl-filter-cam');
+    select.replaceChildren(el('option', { value: '' }, 'Todas as câmeras'), ...scan.cameras.map((c) => el('option', { value: c }, camName(c))));
+  }
+  if (changed) {
+    loadTimeline(scan);
+    loadPassages(true);
+  }
+  if (RUNNING.has(scan.state)) ppl.timer = setTimeout(() => openScan(id, true), 5000);
+}
+
+function renderScanStatus(scan) {
+  const d = scan.detail ?? {};
+  const running = RUNNING.has(scan.state);
+  const pct = Math.round((scan.progress || 0) * 100);
+  const head = {
+    'na fila': 'Na fila. Começa quando a busca anterior terminar.',
+    rodando: `Analisando: ${pct}%${d.eta ? `, faltam ~${d.eta_text}` : ', calculando quanto falta…'}`,
+    cancelando: 'Parando…',
+    pronta: scan.total ? `Pronta: ${scan.stayed} pessoa${scan.stayed === 1 ? '' : 's'} parou${scan.stayed === 1 ? '' : 'ram'} na frente das câmeras, ${scan.total} apareceram no total.` : 'Pronta: ninguém apareceu nas câmeras nesse período.',
+    cancelada: `Parada antes do fim (${pct}%). O que foi achado até ali está abaixo.`,
+    erro: `Erro: ${scan.error ?? 'falha na busca'}`,
+  }[scan.state] ?? scan.state;
+  const rows = Object.entries(d.cameras ?? {}).map(([cam, c]) => {
+    const parts = [CAM_STATE[c.state] ?? c.state];
+    if (c.until && c.state === 'analisando') parts[0] += ` (vídeo das ${c.until.slice(11, 16)})`;
+    if (c.people) parts.push(`${c.stayed} parou${c.stayed === 1 ? '' : 'ram'}, ${c.people} no total`);
+    if (c.bytes) parts.push(`baixado ${gb(c.received)} de ${gb(c.bytes)}`);
+    return el('li', {}, el('span', {}, camName(Number(cam))), el('span', {}, parts.join(' · ') + (c.errors?.length ? ` · ${c.errors.join('; ')}` : '')));
+  });
+  const tech = [d.speed_mbs ? `download ${String(d.speed_mbs).replace('.', ',')} MB/s` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
+  $('#ppl-scan-status').replaceChildren(...[
+    el('div', { class: running ? '' : 'muted' }, head),
+    running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null,
+    rows.length ? el('ul', { class: 'kv ppl-cams' }, ...rows) : null,
+    tech && running ? el('div', { class: 'sub muted small-print' }, tech) : null,
+  ].filter(Boolean));
+}
+
+async function loadTimeline(scan) {
+  const box = $('#ppl-timeline');
+  let items;
+  try {
+    items = await api(`/api/pessoas/buscas/${scan.id}/linha`);
+  } catch {
+    box.hidden = true;
+    return;
+  }
+  const t0 = dvrToDate(scan.begin).getTime();
+  const span = Math.max(dvrToDate(scan.end).getTime() - t0, 1);
+  const at = (t) => Math.min(100, Math.max(0, ((dvrToDate(t).getTime() - t0) / span) * 100));
+  const rows = scan.cameras.map((cam) => el('div', { class: 'tl-row' },
+    el('span', { class: 'tl-label' }, camName(cam)),
+    el('div', { class: 'tl-track' }, ...items.filter((it) => it.camera === cam).map((it) => el('button', {
+      type: 'button',
+      class: `tl-mark${it.stayed ? ' on' : ''}`,
+      style: `left:${at(it.begin).toFixed(3)}%;width:${it.stayed ? Math.max(0.6, (it.seconds * 1000 / span) * 100).toFixed(3) : 0.3}%`,
+      title: `${it.begin.slice(11, 19)} · ${it.stayed ? 'ficou' : 'passou'} ${dur(it.seconds)}`,
+      'aria-label': `${camName(cam)}, ${it.begin.slice(11, 19)}, ${it.stayed ? 'ficou' : 'passou'} ${dur(it.seconds)}`,
+      onclick: () => openPassageById(it.id),
+    })))));
+  const ticks = [0, 0.25, 0.5, 0.75, 1].map((f) => {
+    const d = new Date(t0 + f * span);
+    return el('span', {}, `${pad(d.getHours())}:${pad(d.getMinutes())}${span < 600e3 ? `:${pad(d.getSeconds())}` : ''}`);
+  });
+  box.replaceChildren(...rows, el('div', { class: 'tl-axis' }, ...ticks));
+  box.hidden = false;
+}
+
+async function loadPassages(reset) {
+  const scan = ppl.scan;
+  if (!scan) return;
+  const list = $('#ppl-list');
+  if (reset) {
+    ppl.offset = 0;
+    list.replaceChildren(el('li', { class: 'empty' }, 'Carregando…'));
+  }
+  const filter = $('#ppl-filter .on')?.dataset.f ?? 'paradas';
+  const q = new URLSearchParams({ filtro: filter, ordem: $('#ppl-order').value, offset: ppl.offset, limit: 120 });
+  if ($('#ppl-filter-cam').value) q.set('camera', $('#ppl-filter-cam').value);
+  let items;
+  try {
+    items = await api(`/api/pessoas/buscas/${scan.id}/passagens?${q}`);
+  } catch (err) {
+    list.replaceChildren(el('li', { class: 'empty' }, `Erro: ${err.message}`));
+    return;
+  }
+  if (reset) list.replaceChildren();
+  const multiDay = scan.begin.slice(0, 10) !== scan.end.slice(0, 10);
+  list.append(...items.map((p) => passageItem(p, multiDay)));
+  ppl.offset += items.length;
+  $('#ppl-more').hidden = items.length < 120;
+  if (!list.childElementCount) {
+    const empty = {
+      paradas: RUNNING.has(scan.state) ? 'Ninguém parou na frente das câmeras até agora.' : 'Ninguém parou na frente das câmeras. Veja em Todas quem só passou.',
+      todas: RUNNING.has(scan.state) ? 'Ninguém apareceu até agora.' : 'Ninguém apareceu nas câmeras nesse período.',
+      rostos: 'Nenhum rosto ficou nítido o bastante (a pessoa precisa passar perto da câmera, de frente).',
+    }[filter];
+    list.replaceChildren(el('li', { class: 'empty' }, empty));
+  }
+}
+
+function passageTags(p) {
+  const tags = [];
+  if (p.match) tags.push(el('span', { class: `tag ${p.match.by === 'rosto' ? 'match' : 'info'}` }, p.match.by === 'rosto' ? `rosto ${p.match.label}` : p.match.label));
+  if (p.video) tags.push(el('span', { class: 'tag info' }, 'vídeo'));
+  if (p.faces) tags.push(el('span', { class: 'tag off' }, 'rosto'));
+  if (p.night) tags.push(el('span', { class: 'tag off' }, 'noite'));
+  return tags.length ? el('div', { class: 'tags' }, ...tags) : null;
+}
+
+function passageSummary(p) {
+  if (p.still) return `Parado no mesmo lugar ${dur(p.seconds)}: pode não ser gente`;
+  return p.stayed ? `Ficou ${dur(p.seconds)}` : `Passou (${dur(p.seconds)} na imagem)`;
+}
+
+function passageItem(p, withDate = false) {
+  return el('li', { class: `ppl-item${p.stayed && !p.still ? ' stayed' : ''}`, tabindex: 0, role: 'button', onclick: () => openPassage(p), onkeydown: (e) => { if (e.key === 'Enter') openPassage(p); } },
+    el('img', { class: 'ppl-thumb', src: p.thumb, alt: '', loading: 'lazy' }),
+    el('div', { class: 'main' },
+      el('div', {}, withDate ? `${dayMonth(p.begin)} ${p.begin.slice(11, 19)}` : p.begin.slice(11, 19)),
+      el('div', { class: 'sub' }, `${camName(p.camera)} · ${passageSummary(p)}`),
+      passageTags(p)));
+}
+
+// ---- detalhe de uma passagem
+
+async function openPassageById(id) {
+  try {
+    openPassage(await api(`/api/pessoas/passagens/${id}`));
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function closePassage() {
+  const sheet = $('#ppl-sheet');
+  sheet.querySelector('video')?.pause();
+  sheet.hidden = true;
+  $('#ppl-sheet-media').replaceChildren();
+  ppl.sheetPassage = null;
+}
+
+function openPassage(p) {
+  ppl.sheetPassage = p;
+  $('#ppl-sheet').hidden = false;
+  $('#ppl-sheet-title').textContent = `${camName(p.camera)} · ${shortWhen(p.begin)}`;
+  const media = $('#ppl-sheet-media');
+  if (p.video) {
+    const note = el('p', { class: 'ppl-media-note', hidden: true }, 'Este navegador não toca H.265. Use Baixar vídeo e abra no VLC.');
+    const video = el('video', { src: p.video, poster: p.frame, controls: true, playsinline: true, preload: 'metadata' });
+    video.onerror = () => { note.hidden = false; };
+    media.replaceChildren(video, note);
+  } else {
+    media.replaceChildren(el('img', { src: p.frame, alt: `Quadro com a pessoa marcada, ${p.begin.slice(11, 19)}` }));
+  }
+  const info = [
+    ['Apareceu', p.begin.slice(11, 19)],
+    ['Sumiu', p.end.slice(11, 19)],
+    ['Tempo na imagem', dur(p.seconds)],
+    ['Vista em', `${p.sightings} quadro${p.sightings > 1 ? 's' : ''} (um a cada ~2 s)`],
+  ];
+  if (p.clip === 2) info.push(['Vídeo', 'começo e fim da visita (a visita foi longa)']);
+  if (p.match) info.push(['Comparação', p.match.by === 'rosto' ? `rosto ${p.match.label} (${Math.round(p.match.score * 100)}%)` : `roupa parecida (${Math.round(p.match.score * 100)}%)`]);
+  $('#ppl-sheet-info').replaceChildren(...info.map(([k, v]) => kv(k, v)));
+  const actions = [
+    el('button', { class: 'ghost small', type: 'button', onclick: () => showSimilar(p) }, icon('search'), 'Parecidos'),
+    el('button', { class: 'ghost small', type: 'button', onclick: () => showWho(p) }, icon('person'), 'Quem é?'),
+  ];
+  if (p.video) actions.push(el('a', { class: 'ghost small', href: `${p.video}?download=1` }, icon('download'), 'Baixar vídeo'));
+  if (p.file?.FileName) actions.push(el('button', { class: 'ghost small', type: 'button', onclick: () => openFullRecording(p) }, icon('rec'), 'Gravação inteira'));
+  $('#ppl-sheet-actions').replaceChildren(...actions);
+  const extra = [el('div', { class: 'ppl-crops' },
+    el('img', { src: p.thumb, alt: 'Recorte da pessoa' }),
+    p.face ? el('img', { src: p.face, alt: 'Rosto' }) : null)];
+  $('#ppl-sheet-extra').replaceChildren(...extra);
+}
+
+async function showSimilar(p) {
+  const box = el('div', {}, el('p', { class: 'muted' }, 'Procurando parecidos…'));
+  $('#ppl-sheet-extra').replaceChildren(box);
+  try {
+    const items = await api(`/api/pessoas/passagens/${p.id}/parecidos`);
+    if (!items.length) { box.replaceChildren(el('p', { class: 'muted' }, 'Nada parecido nas buscas feitas.')); return; }
+    box.replaceChildren(el('h3', { class: 'ppl-section' }, 'Parecidos (rosto ou roupa)'), el('ul', { class: 'ppl-list compact' }, ...items.map((it) => passageItem(it, true))));
+  } catch (err) {
+    box.replaceChildren(el('p', { class: 'muted' }, `Erro: ${err.message}`));
+  }
+}
+
+function showWho(p) {
+  const select = el('select', { 'aria-label': 'Pessoa' },
+    el('option', { value: '' }, 'Pessoa nova…'),
+    ...ppl.people.map((x) => el('option', { value: x.id }, x.name)));
+  const name = el('input', { maxlength: 60, placeholder: 'Nome', 'aria-label': 'Nome da pessoa nova' });
+  select.onchange = () => { name.hidden = Boolean(select.value); };
+  const form = el('form', { class: 'row ppl-who', onsubmit: async (e) => {
+    e.preventDefault();
+    const body = select.value ? { procurada: Number(select.value) } : { name: name.value };
+    try {
+      const person = await api(`/api/pessoas/passagens/${p.id}/procurada`, { method: 'POST', body });
+      toast(`Guardado em ${person.name}. As buscas por foto dela já usam esta passagem.`, 5000);
+      ppl.people = (await api('/api/pessoas')).procuradas;
+      $('#ppl-sheet-extra').replaceChildren();
+    } catch (err) {
+      toast(err.message, 5000);
+    }
+  } }, select, name, el('button', { type: 'submit' }, 'Guardar'));
+  $('#ppl-sheet-extra').replaceChildren(
+    el('p', { class: 'muted small-print' }, p.faces ? 'Guarde o rosto e a roupa desta passagem numa pessoa, para achar os outros momentos em que ela aparece.' : 'Esta passagem não tem rosto nítido; fica guardada só a cor da roupa (serve para o mesmo dia).'),
+    form);
+}
+
+function openFullRecording(p) {
+  closePassage();
+  const f = p.file;
+  const start = Math.max(0, (dvrToDate(p.begin) - dvrToDate(f.BeginTime)) / 1000 - 5);
+  location.hash = `#gravacoes?cam=${p.camera}&date=${p.begin.slice(0, 10)}`;
+  setTimeout(() => openClip({ camera: p.camera, file: f.FileName, begin: f.BeginTime, end: f.EndTime, size: f.FileLength ? parseInt(f.FileLength, 16) * 1024 : null }, start), 50);
+}
+
+// ---- pessoas procuradas por foto
+
+async function openPerson(id) {
+  clearTimeout(ppl.personTimer);
+  $('#ppl-person').hidden = false;
+  let person;
+  try {
+    person = await api(`/api/pessoas/procuradas/${id}`);
+  } catch (err) {
+    $('#ppl-person-title').textContent = 'Pessoa';
+    $('#ppl-matches').replaceChildren(el('li', { class: 'empty' }, `Erro: ${err.message}`));
+    return;
+  }
+  if (currentView !== 'people' || $('#ppl-person').hidden) return;
+  $('#ppl-person').dataset.id = id;
+  $('#ppl-person-title').textContent = person.name;
+  const label = { pendente: 'analisando…', pronta: 'rosto ok', 'sem rosto': 'sem rosto', erro: 'erro' };
+  $('#ppl-photos').replaceChildren(...person.photos.map((f) => el('div', { class: `ppl-photo ${f.state.replace(' ', '-')}` },
+    el('img', { src: f.url, alt: '', loading: 'lazy' }),
+    el('span', { class: 'state', title: f.error ?? '' }, f.state === 'sem rosto' && f.has_appearance ? 'sem rosto: só a roupa' : (label[f.state] ?? f.state)),
+    el('button', { class: 'del', type: 'button', 'aria-label': 'Apagar foto', onclick: () => deletePhoto(f.id) }, '×'))));
+  const pending = person.photos.some((f) => f.state === 'pendente');
+  const faces = person.photos.filter((f) => f.state === 'pronta').length;
+  $('#ppl-photo-status').textContent = !person.photos.length
+    ? 'Mande uma ou mais fotos. Rosto de frente, sem óculos escuros, funciona melhor.'
+    : pending ? 'Analisando as fotos no Pi…' : faces ? `${faces} foto${faces > 1 ? 's' : ''} com rosto.` : 'Nenhuma foto com rosto: a comparação fica só pela roupa.';
+  if (pending) ppl.personTimer = setTimeout(() => openPerson(id), 2500);
+  loadMatches(id);
+}
+
+async function loadMatches(id) {
+  const list = $('#ppl-matches');
+  try {
+    const items = await api(`/api/pessoas/procuradas/${id}/momentos`);
+    list.replaceChildren(...items.map((p) => passageItem(p, true)));
+    if (!items.length) list.replaceChildren(el('li', { class: 'empty' }, 'Nenhum momento encontrado nas buscas feitas até agora. Faça uma busca do período em que a pessoa deve ter passado.'));
+  } catch (err) {
+    list.replaceChildren(el('li', { class: 'empty' }, `Erro: ${err.message}`));
+  }
+}
+
+async function shrinkPhoto(file, max = 1600) {
+  let src = await createImageBitmap(file, { imageOrientation: 'from-image' }).catch(() => null);
+  if (!src) {
+    src = new Image();
+    src.src = URL.createObjectURL(file);
+    await src.decode();
+  }
+  const w = src.width || src.naturalWidth;
+  const h = src.height || src.naturalHeight;
+  const s = Math.min(1, max / Math.max(w, h));
+  const canvas = el('canvas', { width: Math.round(w * s), height: Math.round(h * s) });
+  canvas.getContext('2d').drawImage(src, 0, 0, canvas.width, canvas.height);
+  if (src instanceof HTMLImageElement) URL.revokeObjectURL(src.src);
+  return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('não consegui ler a foto'))), 'image/jpeg', 0.9));
+}
+
+async function uploadPhoto(id, blob, retry = true) {
+  const res = await fetch(`/api/pessoas/procuradas/${id}/fotos`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
+  if (res.status === 401 && retry) {
+    await ensureSession();
+    return uploadPhoto(id, blob, false);
+  }
+  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  return res.json();
+}
+
+async function addPhotos(e) {
+  const id = Number($('#ppl-person').dataset.id);
+  const files = [...e.target.files];
+  e.target.value = '';
+  let sent = 0;
+  for (const file of files) {
+    $('#ppl-photo-status').textContent = `Enviando ${sent + 1} de ${files.length}…`;
+    try {
+      await uploadPhoto(id, await shrinkPhoto(file));
+      sent += 1;
+    } catch (err) {
+      toast(`${file.name}: ${err.message}`, 5000);
+    }
+  }
+  openPerson(id);
+}
+
+async function deletePhoto(photoId) {
+  if (!confirm('Apagar esta foto?')) return;
+  try {
+    await api(`/api/pessoas/fotos/${photoId}/apagar`, { method: 'POST', body: {} });
+  } catch (err) {
+    toast(err.message);
+  }
+  openPerson(Number($('#ppl-person').dataset.id));
+}
+
+function setupPeople() {
+  $('#ppl-form').addEventListener('submit', createScan);
+  $('#ppl-form').addEventListener('input', updateEstimate);
+  $('#ppl-form').addEventListener('change', updateEstimate);
+  $('#ppl-person-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const person = await api('/api/pessoas/procuradas', { method: 'POST', body: { name: $('#ppl-person-name').value } });
+      $('#ppl-person-name').value = '';
+      location.hash = `#pessoas/pessoa/${person.id}`;
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+  const back = () => { location.hash = '#pessoas'; };
+  $('#ppl-scan-back').onclick = back;
+  $('#ppl-person-back').onclick = back;
+  $('#ppl-scan-action').onclick = async () => {
+    const scan = ppl.scan;
+    if (!scan) return;
+    const running = RUNNING.has(scan.state);
+    if (!confirm(running ? 'Parar esta busca? O que já foi achado fica guardado.' : 'Apagar esta busca, com as fotos e os vídeos dela?')) return;
+    try {
+      await api(`/api/pessoas/buscas/${scan.id}/${running ? 'parar' : 'apagar'}`, { method: 'POST', body: {} });
+      if (running) openScan(scan.id, true);
+      else back();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  for (const b of document.querySelectorAll('#ppl-filter button')) {
+    b.onclick = () => {
+      for (const x of document.querySelectorAll('#ppl-filter button')) x.classList.toggle('on', x === b);
+      loadPassages(true);
+    };
+  }
+  $('#ppl-filter-cam').onchange = () => loadPassages(true);
+  $('#ppl-order').onchange = () => loadPassages(true);
+  $('#ppl-more').onclick = () => loadPassages(false);
+  $('#ppl-photo-input').onchange = addPhotos;
+  $('#ppl-person-delete').onclick = async () => {
+    const id = Number($('#ppl-person').dataset.id);
+    if (!confirm(`Apagar ${$('#ppl-person-title').textContent} e as fotos?`)) return;
+    try {
+      await api(`/api/pessoas/procuradas/${id}/apagar`, { method: 'POST', body: {} });
+      back();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  $('#ppl-person-menu').onclick = () => {
+    const title = $('#ppl-person-title');
+    const id = Number($('#ppl-person').dataset.id);
+    const input = el('input', { value: title.textContent, maxlength: 60, 'aria-label': 'Nome' });
+    const form = el('form', { class: 'row ppl-rename', onsubmit: async (e) => {
+      e.preventDefault();
+      try {
+        await api(`/api/pessoas/procuradas/${id}`, { method: 'POST', body: { name: input.value } });
+      } catch (err) {
+        toast(err.message);
+      }
+      openPerson(id);
+    } }, input, el('button', { type: 'submit' }, 'Salvar'));
+    title.replaceChildren(form);
+    input.focus();
+  };
+  $('#ppl-sheet-close').onclick = closePassage;
+  $('#ppl-sheet').addEventListener('click', (e) => { if (e.target.id === 'ppl-sheet') closePassage(); });
+}
+
 // ------------------------------------------------------------------ navegação
 
 let currentView = null;
@@ -1204,9 +1750,12 @@ function route() {
   const params = new URLSearchParams(query);
   let view = { 'ao-vivo': 'live', gravacoes: 'recordings', alertas: 'alerts', ajustes: 'settings' }[path] ?? 'live';
   if (path.startsWith('camera/')) view = 'single';
+  if (path === 'pessoas' || path.startsWith('pessoas/')) view = 'people';
   if (path === 'portaria') openGateSheet(params.get('porta') || 'portao');
 
   if (view !== currentView) exitFullscreen();
+  if (!$('#ppl-sheet').hidden) closePassage();
+  if (view !== 'people') { clearTimeout(ppl.timer); clearTimeout(ppl.personTimer); }
   // Sair da câmera desliga o fluxo principal (o mais pesado).
   if (currentView === 'single' && view !== 'single') $('#single-video').replaceChildren();
   currentView = view;
@@ -1220,6 +1769,7 @@ function route() {
   if (view === 'recordings') renderRecordings(params);
   if (view === 'alerts') { setBadge(0); loadAlerts().catch((e) => toast(e.message)); }
   if (view === 'settings') renderSettings();
+  if (view === 'people') renderPeople(path, params);
 }
 
 async function init() {
@@ -1242,6 +1792,8 @@ async function init() {
   $('#alert-more').onclick = () => loadAlerts(true);
   setupGate();
   setupFullscreen();
+  setupPeople();
+  $('#tab-people').hidden = !isAdmin();
   $('#gate-btn').onclick = () => openGateSheet();
   $('#gate-close').onclick = closeGateSheet;
   $('#gate').addEventListener('click', (e) => { if (e.target.id === 'gate') closeGateSheet(); });
@@ -1256,6 +1808,7 @@ async function init() {
     if (e.key !== 'Escape') return;
     if ($('.pseudo-full')) exitFullscreen();
     else if (!$('#lightbox').hidden) $('#lightbox').hidden = true;
+    else if (!$('#ppl-sheet').hidden) closePassage();
     else if (!$('#gate').hidden) closeGateSheet();
   });
   $('#gate-test').onclick = async () => {

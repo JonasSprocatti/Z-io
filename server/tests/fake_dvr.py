@@ -7,7 +7,10 @@ import json
 import struct
 from datetime import datetime
 
+from datetime import timedelta
+
 from zoio import dvrip
+from zoio.xmstream import pack_time
 
 H = dvrip.HEADER
 
@@ -28,6 +31,51 @@ def wrap_annexb(es: bytes, codec: int = 3, fps: int = 15) -> bytes:
         nal = b"\x00\x00\x00\x01" + nal
         out += frame(0xFC if i % 30 == 0 else 0xFD, nal, codec, fps)
         if i % 5 == 0:
+            out += frame(0xFA, b"\xd5" * 320)
+    return bytes(out)
+
+
+def access_units(es: bytes) -> list[tuple[bool, bytes]]:
+    """Separa um Annex B H.265 em quadros (unidades de acesso); True = quadro I (IRAP)."""
+    starts = []
+    i = es.find(b"\x00\x00\x01")
+    while i != -1:
+        starts.append(i - 1 if i > 0 and es[i - 1] == 0 else i)
+        i = es.find(b"\x00\x00\x01", i + 3)
+    nals = [es[a : starts[k + 1] if k + 1 < len(starts) else len(es)] for k, a in enumerate(starts)]
+    units: list[list[bytes]] = []
+    cur: list[bytes] = []
+    has_slice = False
+    for n in nals:
+        head = n[3:] if n[2] == 1 else n[4:]
+        typ = (head[0] >> 1) & 0x3F
+        is_slice = typ < 32
+        if cur and has_slice and ((typ in (32, 35)) or (is_slice and head[2] & 0x80)):
+            units.append(cur)
+            cur, has_slice = [], False
+        cur.append(n)
+        has_slice = has_slice or is_slice
+    if cur:
+        units.append(cur)
+
+    def irap(n: bytes) -> bool:
+        head = n[3:] if n[2] == 1 else n[4:]
+        return 16 <= ((head[0] >> 1) & 0x3F) <= 23
+
+    return [(any(irap(n) for n in u), b"".join(u)) for u in units]
+
+
+def wrap_timed(es: bytes, start, fps: int = 15, width: int = 320, height: int = 180) -> bytes:
+    """Gravação no formato privado com a hora certa em cada quadro I (como o DVR real).
+    Com `start=None`, os quadros vão sem hora (campo zerado)."""
+    out = bytearray()
+    for i, (key, unit) in enumerate(access_units(es)):
+        if key:
+            when = pack_time(start + timedelta(seconds=i / fps)) if start is not None else 0
+            out += b"\x00\x00\x01\xfc" + struct.pack("<BBBBII", 3, fps, width // 8, height // 8, when, len(unit)) + unit
+        else:
+            out += b"\x00\x00\x01\xfd" + struct.pack("<I", len(unit)) + unit
+        if i % 3 == 0:
             out += frame(0xFA, b"\xd5" * 320)
     return bytes(out)
 

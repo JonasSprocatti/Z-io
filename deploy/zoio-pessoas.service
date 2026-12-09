@@ -1,0 +1,28 @@
+[Unit]
+Description=Zóio: pessoas nas gravações (análise no Pi)
+After=network-online.target zoio.service
+Wants=network-online.target
+
+[Service]
+User=zoio
+Group=zoio
+Environment=ZOIO_ENV_FILE=/etc/zoio/zoio.env
+ExecStart=/opt/zoio/venv/bin/python -m zoio pessoas worker
+Restart=always
+RestartSec=10
+# Fica atrás do ao vivo e do app: a análise usa o processador que sobrar.
+Nice=15
+CPUWeight=20
+IOWeight=20
+MemoryMax=600M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/zoio
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -76,6 +76,29 @@ async def test_download_becomes_playable_mp4(make_cfg, hevc_es):
         await dvr.stop()
 
 
+async def test_bounded_download_waits_for_the_consumer():
+    data = bytes(range(256)) * 4096  # 1 MiB, 128 pedaços de 8 KiB
+    dvr = await FakeDVR(recording=data).start()
+    try:
+        async with dvrip.Connection("127.0.0.1", dvr.port, "admin", "segredo") as conn:
+            got = bytearray()
+            async for chunk in conn.download("/idea0/x.h264", "2026-10-26 12:00:00", "2026-10-26 12:10:00", max_chunks=2):
+                assert conn._stream.qsize() <= 2
+                got += chunk
+                if len(got) % (64 * 1024) == 0:
+                    await asyncio.sleep(0.01)  # consumidor lento: o leitor espera vaga na fila
+            assert bytes(got) == data
+            # parar no meio (como a análise faz depois do fim da janela) não trava a conexão
+            chunks = conn.download("/idea0/x.h264", "2026-10-26 12:00:00", "2026-10-26 12:10:00", max_chunks=2)
+            async for chunk in chunks:
+                await asyncio.sleep(0.05)
+                break
+            await chunks.aclose()
+            assert await asyncio.wait_for(conn.clock(), 5) == dvr.clock
+    finally:
+        await dvr.stop()
+
+
 async def test_alarms_reach_store_bus_and_notifier(make_cfg, tmp_path):
     dvr = await FakeDVR().start()
     cfg = make_cfg(dvr.port)
