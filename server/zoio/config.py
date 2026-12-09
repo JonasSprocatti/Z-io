@@ -19,7 +19,8 @@ def read_env_file(path: str | Path) -> dict[str, str]:
     p = Path(path)
     if not p.is_file():
         return values
-    for line in p.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig: o Bloco de Notas do Windows pode gravar uma marca invisível no começo
+    for line in p.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -99,6 +100,8 @@ class Config:
     # Pessoas nas gravações (serviço zoio-pessoas)
     pessoas_threads: int = 3  # núcleos para o detector (o Pi 3 tem 4; sobra um para o resto)
     pessoas_max_mb: int = 3000  # espaço para os vídeos curtos das buscas
+    # Modo PC: endereço do Zóio (o do app, pelo Tailscale) para o PC de casa pegar as buscas
+    pessoas_server: str | None = None
 
     @property
     def gate_enabled(self) -> bool:
@@ -147,8 +150,16 @@ def _aspect(raw: str) -> str | None:
 
 
 def load(env_file: str | None = None) -> Config:
-    env = read_env_file(env_file or os.environ.get("ZOIO_ENV_FILE", DEFAULT_ENV_FILE))
+    env_path = Path(env_file or os.environ.get("ZOIO_ENV_FILE", DEFAULT_ENV_FILE))
+    env = read_env_file(env_path)
     env.update({k: v for k, v in os.environ.items() if k.startswith(("DVR_", "ZOIO_", "GO2RTC_"))})
+    server = env.get("ZOIO_SERVIDOR", "").strip().rstrip("/") or None
+    if server and not server.startswith("https://"):
+        raise SystemExit(f"ZOIO_SERVIDOR precisa começar com https:// (o endereço do app), não {server!r}")
+    # No PC (modo PC), os dados ficam ao lado do arquivo de configuração e a análise usa
+    # todos os núcleos (até 8); no Pi, /var/lib/zoio e 3 núcleos (sobra um para o resto).
+    default_dir = str(env_path.resolve().parent / "dados") if server else "/var/lib/zoio"
+    default_threads = str(min(8, os.cpu_count() or 4)) if server else "3"
 
     missing = [k for k in ("DVR_HOST", "DVR_USER", "DVR_PASS") if not env.get(k)]
     if missing:
@@ -186,7 +197,7 @@ def load(env_file: str | None = None) -> Config:
         listen_host=host or "127.0.0.1",
         listen_port=int(port),
         go2rtc_url=env.get("GO2RTC_URL", "http://127.0.0.1:1984").rstrip("/"),
-        data_dir=Path(env.get("ZOIO_DATA_DIR", "/var/lib/zoio")),
+        data_dir=Path(env.get("ZOIO_DATA_DIR") or default_dir),
         allowed_users={u.strip().lower() for u in env.get("ZOIO_ALLOWED_USERS", "").split(",") if u.strip()},
         device_approval=_flag(env.get("ZOIO_DEVICE_APPROVAL", "1")),
         session_days=int(env.get("ZOIO_SESSION_DAYS", "30")),
@@ -207,6 +218,7 @@ def load(env_file: str | None = None) -> Config:
         bell_names=[n.strip() for n in env.get("ZOIO_BELL_NAMES", "").split(",")] if env.get("ZOIO_BELL_NAMES", "").strip() else [],
         garage_travel=int(env.get("ZOIO_GARAGE_TRAVEL", "30")),
         gate_error=gate_error,
-        pessoas_threads=max(1, int(env.get("ZOIO_PESSOAS_THREADS", "3"))),
+        pessoas_threads=max(1, int(env.get("ZOIO_PESSOAS_THREADS") or default_threads)),
         pessoas_max_mb=int(env.get("ZOIO_PESSOAS_MAX_MB", "3000")),
+        pessoas_server=server,
     )

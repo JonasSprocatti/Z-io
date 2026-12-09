@@ -95,7 +95,7 @@ async def test_everything_locked_without_session(client):
     assert (await client.get("/")).status == 200
     assert (await client.get("/web/app.js")).status == 200
     me = await (await client.get("/api/devices/me")).json()
-    assert me == {"required": True, "device": None, "has_admin": False}
+    assert me == {"required": True, "device": None, "has_admin": False, "pc_mode": True}
 
 
 async def test_pairing_flow(client):

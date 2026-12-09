@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS devices (
     approved_by TEXT,
     last_seen REAL,
     gate INTEGER NOT NULL DEFAULT 0,
-    house INTEGER
+    house INTEGER,
+    role TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
@@ -88,6 +89,8 @@ class Store:
             self.db.execute("UPDATE devices SET gate = 1 WHERE admin = 1 AND status = 'approved'")
         if "house" not in self._columns("devices"):  # casa do aparelho, para a campainha (vazio: todas)
             self.db.execute("ALTER TABLE devices ADD COLUMN house INTEGER")
+        if "role" not in self._columns("devices"):  # 'pc': o PC que analisa as gravações (só usa o modo PC)
+            self.db.execute("ALTER TABLE devices ADD COLUMN role TEXT")
         self.db.commit()
 
     def close(self) -> None:

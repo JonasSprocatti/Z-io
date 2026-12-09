@@ -139,7 +139,7 @@
       <div id="ppl-home">
         <div class="card">
           <h2><svg class="icon"><use href="#i-person-search"/></svg>Procurar pessoas nas gravações</h2>
-          <p class="muted">O Pi baixa as gravações do período, procura pessoas e separa quem ficou parado na frente da câmera, com foto e um vídeo curto. Leva tempo: o download do DVR é lento. Pode fechar o app; o resultado vai aparecendo aqui.</p>
+          <p class="muted">O Zóio baixa as gravações do período, procura pessoas e separa quem ficou parado na frente da câmera, com foto e um vídeo curto. No PC de casa leva minutos; no Pi, horas. Pode fechar o app; o resultado vai aparecendo aqui.</p>
           <form id="ppl-form">
             <div id="ppl-cams" class="chips" role="group" aria-label="Câmeras"></div>
             <div class="row ppl-times">
@@ -154,6 +154,13 @@
                 <option value="60">1 minuto</option>
               </select>
             </label>
+            <label class="field">Onde analisar
+              <select id="ppl-runner">
+                <option value="pc">No PC de casa (rápido)</option>
+                <option value="pi">No Pi (lento: pode levar horas)</option>
+              </select>
+            </label>
+            <p id="ppl-pc-state" class="muted small-print"></p>
             <p id="ppl-estimate" class="muted small-print"></p>
             <button type="submit"><svg class="icon"><use href="#i-search"/></svg>Procurar</button>
           </form>

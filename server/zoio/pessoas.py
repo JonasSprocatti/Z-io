@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import secrets
 import shutil
 import time
 from array import array
@@ -36,6 +37,10 @@ FACE_MAYBE = 0.30  # abaixo do limiar, mas vale olhar (câmera de longe erra par
 CLOTHES_MATCH = 0.88  # roupa parecida (histograma de cores)
 MAX_WINDOW_HOURS = 48
 WORKER_KEY = "pessoas_worker"
+PC_KEY = "pessoas_pc"
+PC_STALE = 90  # sem notícia do PC por mais que isso (s): ele está desligado ou fechou o programa
+RUNNERS = ("pi", "pc")  # onde a busca é processada
+LEASE_HEADER = "X-Zoio-Lease"  # o "contrato" do PC com a busca que ele pegou (veja pc_take)
 IMAGE_KINDS = ("recorte", "quadro", "rosto")
 
 SCHEMA = """
@@ -52,7 +57,9 @@ CREATE TABLE IF NOT EXISTS buscas (
     error TEXT,
     started_at REAL,
     finished_at REAL,
-    requested_by TEXT
+    requested_by TEXT,
+    runner TEXT NOT NULL DEFAULT 'pi',
+    lease TEXT
 );
 CREATE TABLE IF NOT EXISTS passagens (
     id INTEGER PRIMARY KEY,
@@ -163,12 +170,17 @@ class Pessoas:
         self.store = store
         self.db = store.db
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(buscas)")}
+        if "runner" not in cols:  # banco da 0.7.0
+            self.db.execute("ALTER TABLE buscas ADD COLUMN runner TEXT NOT NULL DEFAULT 'pi'")
+        if "lease" not in cols:
+            self.db.execute("ALTER TABLE buscas ADD COLUMN lease TEXT")
         self.db.commit()
         self.dir = Path(data_dir) / "pessoas"
 
     # ---------------------------------------------------------------- buscas
 
-    def create_scan(self, cameras: list[int], begin, end, min_stay: int = 15, by: str | None = None) -> dict:
+    def create_scan(self, cameras: list[int], begin, end, min_stay: int = 15, by: str | None = None, runner: str = "pi") -> dict:
         b, e = parse_time(begin), parse_time(end)
         if e <= b:
             raise PessoasError("o fim precisa ser depois do começo")
@@ -180,15 +192,18 @@ class Pessoas:
         min_stay = int(min_stay)
         if not 3 <= min_stay <= 3600:
             raise PessoasError("tempo mínimo entre 3 s e 1 h")
+        if runner not in RUNNERS:
+            raise PessoasError("escolha onde processar: pi ou pc")
         cur = self.db.execute(
-            "INSERT INTO buscas(created_at, cameras, begin, end, min_stay, state, requested_by) VALUES (?,?,?,?,?,?,?)",
-            (time.time(), ",".join(map(str, cams)), b.strftime(DVR_TIME), e.strftime(DVR_TIME), min_stay, QUEUED, by),
+            "INSERT INTO buscas(created_at, cameras, begin, end, min_stay, state, requested_by, runner) VALUES (?,?,?,?,?,?,?,?)",
+            (time.time(), ",".join(map(str, cams)), b.strftime(DVR_TIME), e.strftime(DVR_TIME), min_stay, QUEUED, by, runner),
         )
         self.db.commit()
         return self.scan(cur.lastrowid)
 
     def _scan_row(self, row) -> dict:
         d = dict(row)
+        d.pop("lease", None)  # só o PC que está com a busca conhece
         d["cameras"] = [int(c) for c in d["cameras"].split(",") if c]
         d["detail"] = json.loads(d["detail"]) if d.get("detail") else {}
         return d
@@ -217,15 +232,40 @@ class Pessoas:
         ).fetchone()
         return {"total": row["total"] or 0, "stayed": row["stayed"] or 0, "with_face": row["with_face"] or 0}
 
-    def next_scan(self) -> dict | None:
-        row = self.db.execute("SELECT id FROM buscas WHERE state = ? ORDER BY id LIMIT 1", (QUEUED,)).fetchone()
+    def next_scan(self, runner: str = "pi") -> dict | None:
+        if runner == "pi":
+            self.release_stale()
+        row = self.db.execute("SELECT id FROM buscas WHERE state = ? AND runner = ? ORDER BY id LIMIT 1", (QUEUED, runner)).fetchone()
         return self.scan(row["id"]) if row else None
 
-    def claim_scan(self, scan_id: int) -> bool:
-        """O serviço pega a busca da fila. Falha se ela foi cancelada nesse meio-tempo."""
-        cur = self.db.execute("UPDATE buscas SET state = ? WHERE id = ? AND state = ?", (RUNNING, scan_id, QUEUED))
+    def claim_scan(self, scan_id: int, runner: str = "pi") -> bool:
+        """Quem processa pega a busca da fila. Falha se ela foi cancelada ou mudou de lugar nesse meio-tempo."""
+        cur = self.db.execute("UPDATE buscas SET state = ? WHERE id = ? AND state = ? AND runner = ?", (RUNNING, scan_id, QUEUED, runner))
         self.db.commit()
         return cur.rowcount == 1
+
+    def scan_control(self, scan_id: int) -> tuple[str | None, str | None]:
+        """Estado e lugar da busca: quem processa confere isto para parar ou passar a vez."""
+        row = self.db.execute("SELECT state, runner FROM buscas WHERE id = ?", (scan_id,)).fetchone()
+        return (row["state"], row["runner"]) if row else (None, None)
+
+    def move_scan(self, scan_id: int, runner: str) -> dict:
+        """Muda onde a busca é processada. Rodando, quem está com ela termina o trecho
+        atual e devolve para a fila; o outro continua de onde parou."""
+        if runner not in RUNNERS:
+            raise PessoasError("escolha onde processar: pi ou pc")
+        scan = self.scan(scan_id)
+        if scan is None:
+            raise PessoasError("busca não encontrada")
+        if scan["state"] not in (QUEUED, RUNNING):
+            raise PessoasError("essa busca já terminou")
+        if scan["state"] == RUNNING and scan["runner"] == "pc" and not self.pc_status()["online"]:
+            # o PC sumiu no meio: ninguém vai devolver a busca, então ela volta direto para a fila
+            self.db.execute("UPDATE buscas SET runner = ?, state = ?, lease = NULL WHERE id = ? AND state = ?", (runner, QUEUED, scan_id, RUNNING))
+        else:
+            self.db.execute("UPDATE buscas SET runner = ? WHERE id = ? AND state IN (?, ?)", (runner, scan_id, QUEUED, RUNNING))
+        self.db.commit()
+        return self.scan(scan_id)
 
     def update_scan(self, scan_id: int, **fields) -> None:
         if "detail" in fields and not isinstance(fields["detail"], (str, type(None))):
@@ -248,7 +288,10 @@ class Pessoas:
         # Condicional no próprio UPDATE: o serviço pode pegar a busca da fila ao mesmo tempo.
         cur = self.db.execute("UPDATE buscas SET state = ?, finished_at = ? WHERE id = ? AND state = ?", (CANCELLED, time.time(), scan_id, QUEUED))
         if not cur.rowcount:
-            self.db.execute("UPDATE buscas SET state = ? WHERE id = ? AND state = ?", (CANCELLING, scan_id, RUNNING))
+            if scan["runner"] == "pc" and not self.pc_status()["online"]:  # o PC não está lá para parar
+                self.db.execute("UPDATE buscas SET state = ?, finished_at = ?, lease = NULL WHERE id = ? AND state IN (?, ?)", (CANCELLED, time.time(), scan_id, RUNNING, CANCELLING))
+            else:
+                self.db.execute("UPDATE buscas SET state = ? WHERE id = ? AND state = ?", (CANCELLING, scan_id, RUNNING))
         self.db.commit()
         return self.scan(scan_id)
 
@@ -258,6 +301,7 @@ class Pessoas:
             raise PessoasError("busca não encontrada")
         if state in (RUNNING, CANCELLING):
             raise PessoasError("pare a busca antes de apagar")
+        # (uma busca do PC com o PC desligado já vira "cancelada" ao parar: veja cancel_scan)
         self.db.execute("DELETE FROM rostos WHERE passagem_id IN (SELECT id FROM passagens WHERE busca_id = ?)", (scan_id,))
         self.db.execute("DELETE FROM passagens WHERE busca_id = ?", (scan_id,))
         self.db.execute("DELETE FROM buscas WHERE id = ?", (scan_id,))
@@ -265,9 +309,11 @@ class Pessoas:
         shutil.rmtree(self.scan_dir(scan_id), ignore_errors=True)
 
     def recover(self) -> None:
-        """Na volta do serviço: a busca que rodava volta para a fila (continua de onde parou)."""
-        self.db.execute("UPDATE buscas SET state = ? WHERE state = ?", (QUEUED, RUNNING))
-        self.db.execute("UPDATE buscas SET state = ?, finished_at = ? WHERE state = ?", (CANCELLED, time.time(), CANCELLING))
+        """Na volta do serviço do Pi: a busca que ele rodava volta para a fila (continua de onde
+        parou, no Pi ou no PC, se tinha sido passada para ele). As que estão com o PC (com
+        contrato) ficam como estão: o PC continua com elas."""
+        self.db.execute("UPDATE buscas SET state = ? WHERE state = ? AND lease IS NULL", (QUEUED, RUNNING))
+        self.db.execute("UPDATE buscas SET state = ?, finished_at = ? WHERE state = ? AND lease IS NULL", (CANCELLED, time.time(), CANCELLING))
         self.db.commit()
 
     def scan_dir(self, scan_id: int) -> Path:
@@ -282,6 +328,10 @@ class Pessoas:
         cur = self.db.execute(f"INSERT INTO passagens({cols}) VALUES ({marks})", tuple(fields.values()))
         self.db.commit()
         return cur.lastrowid
+
+    async def passage_ready(self, passage_id: int) -> None:
+        """Passagem completa (imagens, rostos e vídeo já no lugar). Aqui não há nada a fazer;
+        no PC (pc.py) é a hora de mandar tudo para o Pi."""
 
     def update_passage(self, passage_id: int, **fields) -> None:
         sets = ", ".join(f"{k} = ?" for k in fields)
@@ -488,6 +538,101 @@ class Pessoas:
         clothes_q = [vector(p["appearance"])] if p["appearance"] else []
         clothes_rows = [(r["id"], r["appearance"]) for r in self.db.execute("SELECT id, appearance FROM passagens WHERE appearance IS NOT NULL AND id != ? AND night = ?", (passage_id, p["night"]))] if clothes_q else []
         return self._rank(_scores(queries, face_rows), _scores(clothes_q, clothes_rows), limit)
+
+    # ---------------------------------------------------------------- PC de casa
+
+    def pc_status(self) -> dict:
+        raw = self.store.get(PC_KEY)
+        status = json.loads(raw) if raw else {}
+        status["online"] = bool(status.get("at")) and time.time() - status["at"] < PC_STALE
+        return status
+
+    def set_pc_status(self, **fields) -> None:
+        old = self.pc_status()
+        old.pop("online", None)
+        now = time.time()
+        if all(old.get(k) == v for k, v in fields.items()) and now - old.get("at", 0) < 15:
+            return  # nada mudou: poupa o cartão do Pi (o PC avisa a cada 2 s)
+        self.store.set(PC_KEY, json.dumps({**old, **fields, "at": now}, ensure_ascii=False))
+
+    def pc_busy_elsewhere(self, device_id: str) -> bool:
+        """Outro PC (outro cadastro) está no meio de uma busca: um PC por vez."""
+        status = self.pc_status()
+        return bool(status["online"] and status.get("scan") and status.get("device") not in (None, device_id))
+
+    def pc_take(self) -> tuple[dict, str] | None:
+        """O PC pede trabalho. Primeiro a busca que ele já estava fazendo (o programa foi
+        fechado e aberto de novo), depois a mais antiga da fila marcada para o PC.
+        Devolve a busca e um "contrato" (lease) que o PC manda em cada pedido sobre ela:
+        se a busca for tirada dele enquanto ele estava fora, os pedidos velhos são recusados."""
+        self.db.execute("UPDATE buscas SET state = ?, finished_at = ?, lease = NULL WHERE state = ? AND lease IS NOT NULL", (CANCELLED, time.time(), CANCELLING))
+        self.db.commit()
+        # Só a que o PC já tinha pegado (com contrato): uma que acabou de vir do Pi ainda
+        # está com ele até o Pi devolver para a fila.
+        row = self.db.execute("SELECT id FROM buscas WHERE state = ? AND runner = 'pc' AND lease IS NOT NULL ORDER BY id LIMIT 1", (RUNNING,)).fetchone()
+        scan_id = row["id"] if row else None
+        while scan_id is None:
+            scan = self.next_scan("pc")
+            if scan is None:
+                return None
+            if self.claim_scan(scan["id"], "pc"):
+                scan_id = scan["id"]
+        lease = secrets.token_hex(16)
+        self.db.execute("UPDATE buscas SET lease = ?, started_at = COALESCE(started_at, ?), error = NULL WHERE id = ?", (lease, time.time(), scan_id))
+        self.db.commit()
+        return self.scan(scan_id), lease
+
+    def release_stale(self) -> None:
+        """Busca que estava com o PC quando ele sumiu (desligou ou fechou o programa) e que
+        alguém mandou para o Pi ou mandou parar: sem o PC para devolver, resolve aqui."""
+        held = self.db.execute("SELECT 1 FROM buscas WHERE lease IS NOT NULL AND state IN (?, ?) LIMIT 1", (RUNNING, CANCELLING)).fetchone()
+        if held is None or self.pc_status()["online"]:
+            return
+        self.db.execute("UPDATE buscas SET state = ?, lease = NULL WHERE state = ? AND runner = 'pi' AND lease IS NOT NULL", (QUEUED, RUNNING))
+        self.db.execute("UPDATE buscas SET state = ?, finished_at = ?, lease = NULL WHERE state = ? AND lease IS NOT NULL", (CANCELLED, time.time(), CANCELLING))
+        self.db.commit()
+
+    def scan_lease(self, scan_id: int) -> str | None:
+        row = self.db.execute("SELECT lease FROM buscas WHERE id = ?", (scan_id,)).fetchone()
+        return row["lease"] if row else None
+
+    def store_passage(self, scan_id: int, camera: int, fields: dict, faces: list[tuple[float, bytes]]) -> int:
+        """Grava uma passagem que veio pronta do PC (as fotos e o vídeo chegam logo depois)."""
+        pid = self.add_passage(scan_id, camera, **fields)
+        if faces:
+            self.add_faces(faces, passage_id=pid)
+        return pid
+
+    def find_passage(self, scan_id: int, camera: int, begin: str, end: str, sightings: int) -> int | None:
+        """A mesma passagem já gravada (o PC mandou de novo porque a resposta se perdeu)."""
+        row = self.db.execute(
+            "SELECT id FROM passagens WHERE busca_id = ? AND camera = ? AND begin = ? AND end = ? AND sightings = ?",
+            (scan_id, camera, begin, end, sightings),
+        ).fetchone()
+        return row["id"] if row else None
+
+    def delete_passage(self, passage_id: int) -> None:
+        row = self.db.execute("SELECT busca_id FROM passagens WHERE id = ?", (passage_id,)).fetchone()
+        self.db.execute("DELETE FROM rostos WHERE passagem_id = ?", (passage_id,))
+        self.db.execute("DELETE FROM passagens WHERE id = ?", (passage_id,))
+        self.db.commit()
+        if row:
+            for kind in (*IMAGE_KINDS, "video"):
+                self.passage_path(passage_id, kind, row["busca_id"]).unlink(missing_ok=True)
+
+    def finish_scan(self, scan_id: int, state: str, error: str | None = None, detail: dict | None = None) -> None:
+        """Fim de uma busca do PC: pronta, com erro, cancelada ou devolvida para a fila."""
+        self.db.execute("UPDATE buscas SET lease = NULL WHERE id = ?", (scan_id,))
+        fields: dict = {"state": state, "error": error}
+        if detail is not None:
+            fields["detail"] = detail
+        if state == DONE:
+            fields.update(progress=1.0, finished_at=time.time())
+        elif state == QUEUED:  # passou a vez (para o Pi, ou o PC vai continuar depois)
+            fields.update(finished_at=None)
+        else:
+            fields.update(finished_at=time.time())
+        self.update_scan(scan_id, **fields)
 
     # ---------------------------------------------------------------- serviço de análise
 

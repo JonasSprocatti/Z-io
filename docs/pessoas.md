@@ -4,12 +4,13 @@ O Zóio procura pessoas nas gravações que já estão no DVR e separa quem **pa
 
 Foi feito para perguntas como "o carteiro veio mesmo?": em vez de assistir horas de gravação, você olha uma lista de poucas visitas, cada uma com foto e vídeo.
 
-Tudo roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prioridade baixa. Nada sai de casa: as gravações, as fotos e os rostos ficam no Pi. Só aparelhos **administradores** veem a aba Pessoas.
+A análise roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prioridade baixa, ou, bem mais rápido, [no PC de casa](#analisar-no-pc-de-casa), que manda o resultado para o Pi. Nada sai de casa: as gravações, as fotos e os rostos ficam no Pi. Só aparelhos **administradores** veem a aba Pessoas.
 
 ## Sumário
 
 - [Como usar pelo app](#como-usar-pelo-app)
 - [Procurar por foto](#procurar-por-foto)
+- [Analisar no PC de casa](#analisar-no-pc-de-casa)
 - [Linha de comando](#linha-de-comando)
 - [Quanto tempo leva](#quanto-tempo-leva)
 - [O que ele acerta e o que não acerta](#o-que-ele-acerta-e-o-que-não-acerta)
@@ -20,8 +21,8 @@ Tudo roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prioridade
 ## Como usar pelo app
 
 1. Abra a aba **Pessoas**.
-2. Em **Procurar pessoas nas gravações**, marque as câmeras que mostram o lugar, escolha o **começo** e o **fim** (na hora do DVR) e quanto tempo alguém precisa ficar para contar como parado (padrão 15 segundos).
-3. Toque em **Procurar**. A busca vai para a fila e o Pi começa a baixar as gravações do DVR. Pode fechar o app: o resultado vai aparecendo sozinho, e a previsão de quanto falta aparece depois de alguns minutos.
+2. Em **Procurar pessoas nas gravações**, marque as câmeras que mostram o lugar, escolha o **começo** e o **fim** (na hora do DVR), quanto tempo alguém precisa ficar para contar como parado (padrão 15 segundos) e **onde analisar**: no PC de casa (rápido, [precisa instalar](#analisar-no-pc-de-casa)) ou no Pi (lento).
+3. Toque em **Procurar**. A busca vai para a fila e começa a baixar as gravações do DVR. Pode fechar o app: o resultado vai aparecendo sozinho, e a previsão de quanto falta aparece depois de alguns minutos. Uma busca na fila ou rodando pode mudar de lugar no meio (**Passar para o PC de casa** ou **Passar para o Pi**, na tela da busca): quem estava com ela para, e o outro continua dali.
 4. Na tela da busca:
    - a **linha do tempo** mostra cada passagem por câmera (as mais fortes são de quem parou);
    - **Pararam** mostra só quem ficou o tempo mínimo; **Todas** mostra também quem só passou; **Com rosto**, só as passagens em que deu para ver um rosto;
@@ -52,12 +53,67 @@ O DVR apaga as gravações mais antigas quando o HD enche, então vale procurar 
 
 As buscas novas entram na comparação assim que terminam. Para a pessoa aparecer, a câmera precisa ter gravado o período: o Zóio compara com as passagens que as buscas já encontraram.
 
+## Analisar no PC de casa
+
+No Pi 3 a análise é lenta: perto de 1 segundo por quadro, o que dá horas para um dia de gravação de duas câmeras. Um PC comum faz o mesmo trabalho dezenas de vezes mais rápido. No modo PC, um programa no computador de casa:
+
+- entra no Zóio pelo mesmo endereço do app (pelo Tailscale), como um aparelho que você aprova uma vez. Esse aparelho, o **PC da análise**, só faz a busca de pessoas: não vê as câmeras nem as gravações no app, não aprova ninguém e não abre o portão, mesmo que alguém marque "administrador" ao aprovar;
+- pega as buscas marcadas para o PC, baixa as gravações direto do DVR e analisa com até 8 núcleos;
+- manda para o Pi cada pessoa encontrada (fotos, rosto e vídeo curto) e o andamento. O resultado aparece no app do mesmo jeito.
+
+O PC precisa estar na rede de casa (para alcançar o DVR) e com o Tailscale ligado na mesma conta do celular. A senha do DVR fica num arquivo no PC (`C:\zoio-pc\pc.env`), que só o seu usuário lê; ela não passa pelo Pi nem pelo app.
+
+### Instalar no Windows
+
+1. Instale o [Tailscale](https://tailscale.com/download/windows) no PC e entre com a mesma conta do celular. Para conferir, abra o endereço do app no navegador do PC.
+2. Atualize o Zóio no Pi (`cd ~/zoio && git pull && sudo ./deploy/install.sh`), para ele aceitar o PC.
+3. No PC, abra o **PowerShell** (menu Iniciar, digite "PowerShell") e cole:
+
+   ```powershell
+   irm https://raw.githubusercontent.com/JonasSprocatti/Z-io/main/deploy/windows/instalar-pc.ps1 | iex
+   ```
+
+   O [instalador](../deploy/windows/instalar-pc.ps1) usa o Python 3.12 (instala pelo winget, se precisar), cria a pasta `C:\zoio-pc`, instala o Zóio e as bibliotecas da análise, pergunta o endereço do app, o IP, o usuário e a senha do DVR e cria o atalho **Zoio no PC** na área de trabalho.
+4. Abra o atalho. Na primeira vez ele baixa o modelo de rostos (37 MB), confere o DVR e mostra um código. No app, num aparelho administrador, vá em **Ajustes › Aparelhos** e aprove esse código (ele aparece como "PC da análise").
+5. Deixe a janela aberta. Ela mostra o andamento a cada 30 segundos: quanto já foi, o download, o ritmo e quanto falta.
+
+Para atualizar o programa do PC, rode o comando do passo 3 de novo: a configuração fica. Para mudar o IP ou a senha do DVR, abra `C:\zoio-pc\pc.env` no Bloco de Notas.
+
+### Usar
+
+- Na aba **Pessoas**, em **Onde analisar**, escolha **No PC de casa**. O app mostra se o PC está conectado; desligado, a busca espera na fila e começa quando você abrir o atalho.
+- Uma busca rodando no Pi pode ir para o PC: abra a busca e toque em **Passar para o PC de casa**. O Pi termina o quadro em que está e devolve a busca; o PC continua do ponto em que o Pi parou, sem perder quem já foi achado. **Passar para o Pi** faz o contrário (por exemplo, para desligar o PC).
+- Fechar a janela no meio não perde nada: a busca volta para a fila do PC e continua de onde parou quando você abrir de novo (ou passe para o Pi).
+- O PC analisa uma busca por vez. Se ele sumir no meio (desligou, caiu a rede), **Parar** e **Passar para o Pi** funcionam na hora, sem esperar por ele.
+
+### Em outro sistema
+
+O programa é o mesmo (`zoio pessoas pc`) e roda em Linux ou Mac com Python 3.12 ou mais novo:
+
+```bash
+python3 -m venv ~/zoio-pc
+~/zoio-pc/bin/pip install "zoio[pessoas] @ https://github.com/JonasSprocatti/Z-io/archive/refs/heads/main.zip#subdirectory=server"
+~/zoio-pc/bin/zoio --env ~/zoio-pc/pc.env pessoas pc
+```
+
+com o `~/zoio-pc/pc.env` assim (`chmod 600`):
+
+```
+ZOIO_SERVIDOR=https://<nome-do-pi>.<sua-rede>.ts.net
+DVR_HOST=192.168.1.10
+DVR_USER=admin
+DVR_PASS='senha do DVR'
+```
+
+Os dados do PC (a chave dele no Zóio e o modelo de rostos) ficam na pasta `dados`, ao lado do `pc.env`.
+
 ## Linha de comando
 
 ```bash
 sudo zoio pessoas testar      # carrega os modelos e mede a velocidade no Pi
 sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"
-sudo zoio pessoas estado      # andamento das últimas buscas (ou: estado 3)
+sudo zoio pessoas buscar --pc --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"  # no PC de casa
+sudo zoio pessoas estado      # andamento das últimas buscas e se o PC está ligado (ou: estado 3)
 sudo zoio pessoas resultado 3 # quem parou na busca 3 (--todas: também quem só passou)
 sudo zoio pessoas parar 3     # cancela a busca 3
 ```
@@ -73,9 +129,9 @@ journalctl -u zoio-pessoas -f    # log da análise ao vivo
 
 ## Quanto tempo leva
 
-O que mais pesa é baixar as gravações do DVR: no Pi pelo Wi-Fi, perto de 1 MB/s, o mesmo ritmo do **Assistir** da aba Gravações. Quanto uma hora de gravação ocupa depende da câmera e do movimento; o app mostra quanto já baixou e a previsão de quanto falta.
+No Pi 3, o que mais pesa é a análise: perto de 1 segundo por quadro analisado. Ele olha um quadro a cada ~2 segundos de vídeo (os quadros completos que o DVR grava), e só procura pessoas quando a imagem mudou, quando já tem alguém na cena ou a cada 20 segundos. Uma tarde parada passa rápido; uma rua movimentada leva perto de 1 hora de análise por hora de gravação, por câmera. Enquanto isso o download espera a análise, então um download lento no andamento não quer dizer rede ruim. `sudo zoio pessoas testar` mede o tempo por quadro no seu Pi.
 
-A análise acontece enquanto baixa. O Pi 3 olha um quadro a cada ~2 segundos de vídeo (os quadros completos que o DVR grava), e só procura pessoas quando a imagem mudou, quando já tem alguém na cena ou a cada 20 segundos. Uma tarde parada passa rápido; uma rua movimentada demora mais. `sudo zoio pessoas testar` mede o tempo por quadro no seu Pi.
+No PC de casa, o mesmo quadro leva poucos centésimos de segundo, e quem passa a mandar no tempo é o download do DVR (perto de 1 MB/s pelo Wi-Fi do Pi; pelo cabo, bem mais). O app mostra o ritmo ("1 h de gravação a cada X min") e a previsão de quanto falta.
 
 Enquanto analisa, o Pi continua mostrando o ao vivo normalmente: o serviço fica com a menor prioridade de processador e disco, e no máximo 600 MB de memória.
 
@@ -110,7 +166,15 @@ DVR ──DVRIP──► zoio-pessoas ──► SQLite (/var/lib/zoio/zoio.db) �
 9. **Roupa.** Histograma de cor do tronco e das pernas, para comparar quando não há rosto.
 10. **Grava a passagem:** foto da cena com a pessoa marcada, recorte, rosto, e para quem parou o vídeo da visita (5 s antes até 4 s depois; visita longa vira começo e fim). O vídeo sai do rolo por remux do ffmpeg, com a proporção certa.
 
-O servidor principal (`zoio`) não carrega nada disso: ele só lê e escreve as tabelas da busca no SQLite e serve as imagens. O serviço `zoio-pessoas` pega a próxima busca da fila, escreve o andamento a cada 2 s e avisa que está vivo a cada 15 s. Se o Pi reiniciar no meio, a busca interrompida volta para a fila e continua de onde parou.
+O servidor principal (`zoio`) não carrega nada disso: ele só lê e escreve as tabelas da busca no SQLite e serve as imagens. O serviço `zoio-pessoas` pega a próxima busca da fila do Pi, escreve o andamento a cada 2 s e avisa que está vivo a cada 15 s. Se o Pi reiniciar no meio, a busca interrompida volta para a fila e continua de onde parou.
+
+**No PC** (`server/zoio/pc.py`), a mesma análise roda com um "banco" de mentira que, em vez de gravar no SQLite, conversa com o Pi pelos pedidos `/api/pessoas/pc/...`:
+
+- cada busca tem um lugar (`runner`: `pi` ou `pc`). O Pi só pega as dele; o PC pede a próxima das dele a cada 10 s e recebe com ela um **contrato** (um código aleatório) que vai em todo pedido sobre ela. Se a busca for tirada do PC (passada para o Pi ou parada com o PC desligado), o contrato muda e os pedidos atrasados do PC recebem 409;
+- a cada 2 s o PC manda o andamento, e a resposta diz se é para continuar, parar ou passar a vez. Para mudar de lugar no meio, quem está com a busca para no quadro seguinte e devolve para a fila; o outro continua de 10 s antes do último ponto analisado;
+- cada pessoa vai num pedido só (multipart: os dados em JSON, as fotos e o vídeo), conferido no Pi (câmera da busca, horários, tamanhos, JPEG e MP4 de verdade). Uma pessoa repetida (a resposta anterior se perdeu) não duplica;
+- o andamento que o PC informa nunca passa à frente das pessoas que ainda não chegaram ao Pi: se o PC sumir, quem continuar começa antes delas;
+- o vídeo curto sai pelo ffmpeg, se ele estiver instalado, ou pelo PyAV (mesmo resultado, sem precisar instalar o ffmpeg no Windows).
 
 Os modelos, de onde vieram e as licenças estão em [server/zoio/modelos/LEIA-ME.md](../server/zoio/modelos/LEIA-ME.md).
 
@@ -118,8 +182,9 @@ Os modelos, de onde vieram e as licenças estão em [server/zoio/modelos/LEIA-ME
 
 | Método e caminho | Para quê |
 |---|---|
-| `GET /api/pessoas` | buscas, pessoas cadastradas e situação do serviço |
-| `POST /api/pessoas/buscas` | nova busca: `{cameras, begin, end, min_stay}` |
+| `GET /api/pessoas` | buscas, pessoas cadastradas, situação do serviço do Pi e do PC de casa |
+| `POST /api/pessoas/buscas` | nova busca: `{cameras, begin, end, min_stay, runner}` (`runner`: `pi`, o padrão, ou `pc`) |
+| `POST /api/pessoas/buscas/{id}/onde` | passa a busca para o PC ou para o Pi: `{runner}` |
 | `GET /api/pessoas/buscas/{id}` · `/linha` · `/passagens` | andamento, linha do tempo e lista (`filtro`, `ordem`, `camera`, `limit`, `offset`) |
 | `POST /api/pessoas/buscas/{id}/parar` · `/apagar` | cancela ou apaga a busca e os arquivos dela |
 | `GET /api/pessoas/passagens/{id}` · `/video.mp4` · `/{recorte,quadro,rosto}.jpg` · `/parecidos` | uma passagem, o vídeo, as imagens e as parecidas |
@@ -127,6 +192,17 @@ Os modelos, de onde vieram e as licenças estão em [server/zoio/modelos/LEIA-ME
 | `POST /api/pessoas/procuradas` · `GET/POST /api/pessoas/procuradas/{id}` · `/apagar` | cadastrar, ver, renomear e apagar uma pessoa |
 | `POST /api/pessoas/procuradas/{id}/fotos` · `GET .../momentos` | mandar uma foto (JPEG ou PNG, até 8 MB) e ver os momentos |
 | `GET /api/pessoas/fotos/{id}.jpg` · `POST .../apagar` | ver ou apagar uma foto |
+
+### API do PC da análise (só o aparelho com o papel `pc`)
+
+O aparelho do PC se cadastra com `"role": "pc"` em `/api/devices/register` e, aprovado, só alcança estes pedidos (e os de entrar e sair). Os pedidos sobre uma busca levam o contrato no cabeçalho `X-Zoio-Lease`.
+
+| Método e caminho | Para quê |
+|---|---|
+| `POST /api/pessoas/pc/pegar` | avisa que está ligado (`{version, threads, cpus, faces, system}`) e pega a próxima busca do PC: `{scan, lease, aspect}` ou `{scan: null}` |
+| `POST /api/pessoas/pc/buscas/{id}/andamento` | `{progress, detail}`; responde `{state, runner}` (parar ou passar a vez) |
+| `POST /api/pessoas/pc/buscas/{id}/passagens` | uma pessoa: multipart com `dados` (JSON) e depois `recorte`, `quadro`, `rosto` (JPEG) e `video` (MP4) |
+| `POST /api/pessoas/pc/buscas/{id}/fim` | `{state, error, detail}`: pronta, erro, parada ou de volta para a fila |
 
 ## Configuração
 
@@ -136,6 +212,15 @@ No `/etc/zoio/zoio.env` (depois de mudar: `sudo systemctl restart zoio-pessoas`)
 |---|---|---|
 | `ZOIO_PESSOAS_THREADS` | Núcleos do processador que a análise usa | `3` |
 | `ZOIO_PESSOAS_MAX_MB` | Espaço máximo dos vídeos das visitas; os das buscas mais antigas saem primeiro (as fotos ficam) | `3000` |
+
+No PC, no `pc.env` (depois de mudar: feche e abra o atalho):
+
+| Variável | Para quê | Padrão |
+|---|---|---|
+| `ZOIO_SERVIDOR` | Endereço do app (`https://...ts.net`); é o que liga o modo PC | obrigatória |
+| `DVR_HOST`, `DVR_USER`, `DVR_PASS` | O DVR, como no Pi | obrigatórias |
+| `ZOIO_PESSOAS_THREADS` | Núcleos para a análise | todos, até 8 |
+| `ZOIO_DATA_DIR` | Pasta da chave do PC no Zóio e do modelo de rostos | `dados`, ao lado do `pc.env` |
 
 Apagar uma busca no app apaga as fotos, os rostos e os vídeos dela. Apagar uma pessoa apaga as fotos que você mandou.
 
@@ -147,5 +232,10 @@ Apagar uma busca no app apaga as fotos, os rostos e os vídeos dela. Apagar uma 
 | "Sem o modelo de rostos no Pi" | O instalador não conseguiu baixar o SFace. Rode `sudo ./deploy/install.sh` de novo com internet. |
 | Câmera com "nenhuma gravação nesse período" | O DVR não gravou ali nesse horário (gravação só por movimento, HD cheio que já apagou, câmera desligada). Confira na aba Gravações. |
 | Erros de download numa câmera | O Wi-Fi do Pi caiu ou o DVR recusou. A busca tenta de novo e segue para o próximo arquivo; o erro aparece no andamento. Rode a busca de novo só naquele horário. |
-| Busca muito lenta | Normal com Wi-Fi fraco: o download é o gargalo. O cabo de rede no Pi ajuda muito. |
+| Busca muito lenta no Pi | Normal no Pi 3: a análise é o gargalo. Use o [PC de casa](#analisar-no-pc-de-casa) (dá para passar a busca que está rodando). |
+| Busca muito lenta no PC | Aí o gargalo é o download do DVR. Veja o "download" na janela do PC; o cabo de rede no PC e no DVR ajuda. |
+| "PC de casa desligado" no app | Abra o atalho **Zoio no PC**. A busca espera na fila; ou toque em **Passar para o Pi**. |
+| A janela do PC diz "Sem contato com o Zóio" | O Tailscale do PC está desligado ou em outra conta. Abra o endereço do app no navegador do PC para conferir. |
+| A janela do PC diz "Não consegui entrar no DVR" | O PC não está na rede de casa, ou o IP, o usuário ou a senha no `C:\zoio-pc\pc.env` estão errados. |
+| A janela do PC diz "Este PC foi revogado" | Exclua o PC em **Ajustes › Aparelhos**, apague `C:\zoio-pc\dados\aparelho.json` e abra o atalho de novo para pedir outro código. |
 | Nenhum rosto encontrado | A câmera está longe ou alta demais para rostos. Use **Parecidos** (roupa) e confira as fotos. |

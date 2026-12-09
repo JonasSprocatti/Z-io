@@ -132,6 +132,7 @@ def manage_devices(cfg: config.Config, action: str | None, ref: str | None, comm
             for d in items:
                 seen = datetime.fromtimestamp(d["last_seen"]).strftime("%d/%m %H:%M") if d["last_seen"] else "nunca"
                 extras = (" (admin)" if d["admin"] else "") + (" (portaria)" if d["gate"] else "") + (f" (casa {d['house']})" if d["house"] else "")
+                extras += " (PC da análise)" if d.get("role") == devices.PC_ROLE else ""
                 print(f"{d['code']}  {STATUS.get(d['status'], d['status']):<10} {d['name']}{extras}  · visto: {seen}  · id {d['id']}")
             if not cfg.device_approval:
                 print("Atenção: a aprovação de aparelhos está desligada (ZOIO_DEVICE_APPROVAL=0).")
@@ -142,7 +143,7 @@ def manage_devices(cfg: config.Config, action: str | None, ref: str | None, comm
         device = manager.find(ref)
         if action == "aprovar":
             device = manager.approve(device["id"], admin=not common, by="pi")
-            kind = "comum" if common else "administrador (pode aprovar outros)"
+            kind = "PC da análise (só a busca de pessoas)" if device.get("role") == devices.PC_ROLE else ("comum" if common else "administrador (pode aprovar outros)")
             print(f"Aprovado: {device['name']} ({device['code']}), {kind}.")
         elif action == "revogar":
             manager.revoke(device["id"])
@@ -241,6 +242,10 @@ def _size(n: int) -> str:
 def manage_pessoas(cfg: config.Config, args) -> int:
     """Busca de pessoas nas gravações pela linha de comando (o serviço zoio-pessoas faz o trabalho)."""
     action = args.acao
+    if action == "pc":
+        from .pc import run_pc  # o PC de casa faz a análise e manda o resultado para o Pi
+
+        return run_pc(cfg)
     if action == "worker":
         from .analise import run_worker  # numpy e ONNX só aqui: o servidor não carrega
 
@@ -263,15 +268,22 @@ def manage_pessoas(cfg: config.Config, args) -> int:
             if unknown:
                 print(f"Câmera desconhecida: {', '.join(map(str, unknown))}", file=sys.stderr)
                 return 2
-            scan = db.create_scan(cams, args.inicio, args.fim, args.minimo, by="Pi")
-            print(f"Busca {scan['id']} na fila: câmeras {', '.join(map(str, scan['cameras']))}, de {scan['begin']} a {scan['end']} (fica quem parou {scan['min_stay']} s ou mais).")
-            if not worker["online"]:
+            scan = db.create_scan(cams, args.inicio, args.fim, args.minimo, by="Pi", runner="pc" if args.pc else "pi")
+            where = "do PC de casa" if args.pc else "do Pi"
+            print(f"Busca {scan['id']} na fila {where}: câmeras {', '.join(map(str, scan['cameras']))}, de {scan['begin']} a {scan['end']} (fica quem parou {scan['min_stay']} s ou mais).")
+            if args.pc and not db.pc_status()["online"]:
+                print("Atenção: o PC de casa não está conectado. Abra o Zóio no PC (zoio pessoas pc); a busca espera por ele.", file=sys.stderr)
+            elif not args.pc and not worker["online"]:
                 print("Atenção: o serviço zoio-pessoas não está rodando. Veja: sudo systemctl status zoio-pessoas", file=sys.stderr)
             print(f"Acompanhe com: sudo zoio pessoas estado {scan['id']}  (ou no app, aba Pessoas)")
             return 0
         if action == "estado":
             state = "rodando" if worker["online"] else "PARADO (sudo systemctl status zoio-pessoas)"
             print(f"Serviço de análise: {state}" + (f", sem rostos (falta {', '.join(worker['missing'])})" if worker.get("missing") else ""))
+            pc = db.pc_status()
+            if pc.get("at"):
+                seen = datetime.fromtimestamp(pc["at"]).strftime("%d/%m %H:%M")
+                print(f"PC de casa: {'conectado' if pc['online'] else 'desligado'} ({pc.get('name') or 'PC'}, visto {seen})")
             scans = [db.scan(args.busca)] if args.busca else db.scans(10)
             for scan in scans:
                 if scan is None:
@@ -280,7 +292,8 @@ def manage_pessoas(cfg: config.Config, args) -> int:
                 d = scan["detail"] or {}
                 pct = f" {scan['progress'] * 100:.0f}%" if scan["state"] in (RUNNING, CANCELLING) else ""
                 eta = f", faltam ~{d.get('eta_text')}" if scan["state"] == RUNNING and d.get("eta") else ""
-                print(f"#{scan['id']} {scan['state']}{pct}{eta} · câmeras {','.join(map(str, scan['cameras']))} · {scan['begin'][:16]} a {scan['end'][:16]} · {scan['stayed']} ficaram, {scan['total']} passagens")
+                where = " no PC" if scan.get("runner") == "pc" else ""
+                print(f"#{scan['id']} {scan['state']}{where}{pct}{eta} · câmeras {','.join(map(str, scan['cameras']))} · {scan['begin'][:16]} a {scan['end'][:16]} · {scan['stayed']} ficaram, {scan['total']} passagens")
                 for cam, c in (d.get("cameras") or {}).items():
                     extra = f", até {c['until'][11:16]}" if c.get("until") else ""
                     gb = f", baixado {_size(c['received'])} de {_size(c['bytes'])}" if c.get("bytes") else ""
@@ -337,13 +350,14 @@ def main() -> None:
     pt.add_argument("porta", nargs="?", help="com 'acionar': garagem_1, garagem_2...")
     pt.add_argument("--segundos", type=float, default=60, help="com 'radio': quanto tempo escutar (padrão 60)")
     pe = sub.add_parser("pessoas", help="pessoas nas gravações: buscar num período, ver o andamento e o resultado")
-    pe.add_argument("acao", choices=["buscar", "estado", "resultado", "parar", "testar", "worker"])
+    pe.add_argument("acao", choices=["buscar", "estado", "resultado", "parar", "testar", "worker", "pc"])
     pe.add_argument("busca", nargs="?", type=int, help="número da busca (com estado, resultado e parar)")
     pe.add_argument("--cameras", help="com 'buscar': câmeras separadas por vírgula, ex.: 2,7")
     pe.add_argument("--inicio", help='com \'buscar\': começo, hora do DVR ("AAAA-MM-DD HH:MM")')
     pe.add_argument("--fim", help='com \'buscar\': fim ("AAAA-MM-DD HH:MM")')
     pe.add_argument("--minimo", type=int, default=15, help="com 'buscar': segundos parado para contar como 'ficou' (padrão 15)")
     pe.add_argument("--todas", action="store_true", help="com 'resultado': mostra também quem só passou")
+    pe.add_argument("--pc", action="store_true", help="com 'buscar': analisa no PC de casa (zoio pessoas pc), não no Pi")
     args = parser.parse_args()
 
     if args.cmd == "portao" and args.acao == "chave":  # não precisa da configuração
@@ -351,7 +365,10 @@ def main() -> None:
         print("Use a mesma chave em ZOIO_GATE_KEY (/etc/zoio/zoio.env) e em api_key (secrets da placa).", file=sys.stderr)
         return
 
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    if args.cmd == "pessoas" and args.acao == "pc":  # numa janela do PC: só a hora e a mensagem
+        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    else:
+        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
     cfg = config.load(args.env)
 

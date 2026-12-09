@@ -223,7 +223,7 @@ O app tem quatro abas embaixo (cinco nos administradores) e, nos aparelhos com p
 
 ## Pessoas nas gravações
 
-Na aba **Pessoas** (só administradores), escolha as câmeras e um período: o Pi baixa as gravações do DVR, procura pessoas e separa quem **parou** na frente da câmera de quem só passou. Cada passagem tem horário, tempo parado, foto, o rosto quando deu para ver e um vídeo curto da visita, além de atalhos para **Parecidos** (a mesma pessoa em outros horários) e para a gravação inteira.
+Na aba **Pessoas** (só administradores), escolha as câmeras e um período: o Zóio baixa as gravações do DVR, procura pessoas e separa quem **parou** na frente da câmera de quem só passou. Cada passagem tem horário, tempo parado, foto, o rosto quando deu para ver e um vídeo curto da visita, além de atalhos para **Parecidos** (a mesma pessoa em outros horários) e para a gravação inteira.
 
 Em **Procurar por foto**, cadastre uma pessoa e mande fotos dela: o Zóio mostra os momentos, em todas as buscas já feitas, em que ela aparece, pelo rosto ou, sem rosto, pela cor da roupa.
 
@@ -234,7 +234,18 @@ sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-1
 sudo zoio pessoas estado
 ```
 
-Tudo roda no Pi, no serviço `zoio-pessoas`, com prioridade baixa para não atrapalhar o ao vivo. O que mais demora é baixar as gravações do DVR (perto de 1 MB/s pelo Wi-Fi), e o app mostra a previsão. Rosto só sai quando a pessoa chega perto da câmera; à noite, com o infravermelho, a cor da roupa não serve. O guia completo, com limites e funcionamento, está em [docs/pessoas.md](docs/pessoas.md).
+A análise pode rodar em dois lugares, e a busca pode mudar de um para o outro no meio:
+
+- **no Pi**, no serviço `zoio-pessoas`, com prioridade baixa para não atrapalhar o ao vivo. É lento: o Pi 3 leva perto de 1 hora por hora de gravação movimentada, por câmera;
+- **no PC de casa**, bem mais rápido. Um programa no PC entra no Zóio como o aparelho "PC da análise" (que só faz isso: não vê as câmeras nem abre o portão), baixa as gravações direto do DVR e manda o resultado para o Pi. No Windows, a instalação é um comando no PowerShell:
+
+  ```powershell
+  irm https://raw.githubusercontent.com/JonasSprocatti/Z-io/main/deploy/windows/instalar-pc.ps1 | iex
+  ```
+
+  Depois é abrir o atalho **Zoio no PC** e aprovar o código dele em **Ajustes › Aparelhos**. O passo a passo está em [docs/pessoas.md](docs/pessoas.md#analisar-no-pc-de-casa).
+
+Rosto só sai quando a pessoa chega perto da câmera; à noite, com o infravermelho, a cor da roupa não serve. O guia completo, com limites e funcionamento, está em [docs/pessoas.md](docs/pessoas.md).
 
 ## Porteiro do Zóio (portão, campainha e garagens)
 
@@ -353,8 +364,8 @@ O atalho `sudo zoio` roda os comandos como o usuário do serviço:
 | `sudo zoio portao abrir` | Abre o portão |
 | `sudo zoio portao acionar garagem_N` | Um pulso na botoeira da garagem |
 | `sudo zoio portao radio [--segundos N]` | Mostra os códigos de 433 MHz que a placa escuta |
-| `sudo zoio pessoas buscar --cameras 2,7 --inicio "AAAA-MM-DD HH:MM" --fim "..."` | Procura pessoas num período (`--minimo N`: segundos para contar como "parou") |
-| `sudo zoio pessoas estado [N]` | Andamento das buscas |
+| `sudo zoio pessoas buscar --cameras 2,7 --inicio "AAAA-MM-DD HH:MM" --fim "..."` | Procura pessoas num período (`--minimo N`: segundos para contar como "parou"; `--pc`: analisa no PC de casa) |
+| `sudo zoio pessoas estado [N]` | Andamento das buscas e se o PC de casa está ligado |
 | `sudo zoio pessoas resultado N [--todas]` | Quem parou (ou todo mundo) na busca N |
 | `sudo zoio pessoas parar N` | Cancela a busca N |
 | `sudo zoio pessoas testar` | Carrega os modelos e mede a velocidade no Pi |
@@ -392,7 +403,8 @@ O app nos aparelhos se atualiza sozinho na próxima vez que for aberto. A versã
 | "A placa recusou a chave" | `ZOIO_GATE_KEY` diferente do `api_key` do `secrets.yaml` gravado. |
 | Conversa picotando | Wi-Fi fraco no portão (veja em **Ajustes › Servidor**; bom a partir de -65 dBm). Vale um repetidor perto do portão. |
 | Voz baixa ou estourada | Ajuste `ganho_microfone` no topo do `porteiro.yaml` e grave de novo. |
-| Busca de pessoas parada na fila | O serviço `zoio-pessoas` não está rodando: `sudo systemctl status zoio-pessoas`. Mais em [docs/pessoas.md](docs/pessoas.md#problemas-comuns). |
+| Busca de pessoas parada na fila | Na fila do Pi: o serviço `zoio-pessoas` não está rodando (`sudo systemctl status zoio-pessoas`). Na fila do PC: abra o atalho **Zoio no PC**. Mais em [docs/pessoas.md](docs/pessoas.md#problemas-comuns). |
+| Busca de pessoas lenta demais | No Pi 3 é normal. Passe a busca para o PC de casa (botão na tela da busca). |
 
 ## Segurança
 
@@ -414,7 +426,7 @@ pip install -e '.[test,pessoas]'
 pytest
 ```
 
-Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
+Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API) e o modo PC (o programa do PC contra um Pi de verdade em HTTP, a busca passando do Pi para o PC no meio, contrato, permissões do aparelho do PC e o vídeo sem ffmpeg). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
 
 No GitHub rodam dois fluxos: [`testes`](.github/workflows/testes.yml) (pytest no Python 3.10 e 3.12, mais a sintaxe do instalador) e [`firmware`](.github/workflows/firmware.yml) (compila o firmware do porteiro nas variantes com fio e com rádio).
 
@@ -440,6 +452,7 @@ server/zoio/            servidor (Python, aiohttp)
   conversa.py           conversa com o portão (WebSocket ↔ UDP)
   pessoas.py            busca de pessoas: tabelas, comparação de rostos e roupa (leve, usado pelo app)
   analise.py            serviço zoio-pessoas: download, análise, acompanhamento, vídeos
+  pc.py                 modo PC: a mesma análise no PC de casa, mandando o resultado para o Pi
   visao.py              modelos (pessoas, rostos, roupa) com o ONNX Runtime
   modelos/              YOLO26n e YuNet (o SFace o instalador baixa); licenças no LEIA-ME
   store.py              SQLite
@@ -447,6 +460,7 @@ server/zoio/            servidor (Python, aiohttp)
 server/tests/           testes e simuladores
 deploy/                 instalador, serviços do systemd, zoio.env de exemplo
 deploy/esphome/         firmware da placa do porteiro
+deploy/windows/         instalador do modo PC (PowerShell)
 hardware/caixa-porteiro caixa 3D (OpenSCAD e STLs)
 docs/                   arquitetura, porteiro, pessoas, acesso remoto e imagens
 ```

@@ -13,15 +13,15 @@ Para cada câmera de uma busca:
    a melhor foto, o rosto (se deu para ver) e, para quem ficou pelo menos o
    tempo mínimo, um vídeo do começo ao fim da visita.
 
-O Pi 3 leva perto de meio segundo por quadro analisado; o download do DVR
-(~1 MB/s) costuma ser o que mais pesa.
+O Pi 3 leva perto de um segundo por quadro analisado: 9 horas de gravação de
+duas câmeras levam a noite toda. Por isso a mesma análise também roda no PC de
+casa (pc.py), que baixa direto do DVR e manda o resultado para o Pi.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
 import json
 import logging
 import shutil
@@ -39,7 +39,7 @@ from . import __version__, dvrip
 from .clips import remux
 from .config import Config
 from .pessoas import (
-    CANCELLED, CANCELLING, DONE, DVR_TIME, FAILED, PHOTO_FAILED, PHOTO_NO_FACE, PHOTO_READY, Pessoas, eta_text,
+    CANCELLED, CANCELLING, DONE, DVR_TIME, FAILED, PHOTO_FAILED, PHOTO_NO_FACE, PHOTO_READY, QUEUED, Pessoas, eta_text,
 )
 from .store import Store
 from .visao import FaceShot, Models, align_face, appearance, benchmark, face_pose, is_night, resize
@@ -631,7 +631,9 @@ class Scan:
                 p.people, p.stayed = prev.get("people", 0), prev.get("stayed", 0)
                 p.errors = prev.get("errors", [])
             self.cams[c] = p
+        self.runner = scan.get("runner") or "pi"
         self.cancelled = False
+        self.handoff = False  # a busca mudou de lugar (Pi ↔ PC): para aqui e volta para a fila
         self.started = time.monotonic()
         self.downloaded = 0
         self.last_write = 0.0
@@ -654,17 +656,23 @@ class Scan:
                 continue
             try:
                 await self.camera(cam, prog)
-                prog.state = "pronta"
+                # parada no meio: "pronta" faria quem continuar pular o resto desta câmera
+                prog.state = "na fila" if self.handoff else ("cancelada" if self.cancelled else "pronta")
             except Exception as exc:  # uma câmera com problema não derruba a busca
                 log.exception("busca %d, câmera %d: falhou", self.id, cam)
                 prog.state = "erro"
                 prog.errors.append(str(exc) or exc.__class__.__name__)
                 failed.append(cam)
             self.write_progress(force=True)
-        state = CANCELLED if self.cancelled else (FAILED if failed and len(failed) == len(self.cams) else DONE)
+        if self.handoff and self.db.scan_control(self.id)[0] == CANCELLING:
+            self.handoff = False  # mandaram parar enquanto ela mudava de lugar: para de vez
+        if self.handoff:
+            state = QUEUED
+        else:
+            state = CANCELLED if self.cancelled else (FAILED if failed and len(failed) == len(self.cams) else DONE)
         error = "; ".join(f"câmera {c}: {self.cams[c].errors[-1]}" for c in failed if self.cams[c].errors) or None
         self.write_progress(force=True)
-        fields = {"state": state, "finished_at": time.time(), "error": error}
+        fields = {"state": state, "finished_at": None if state == QUEUED else time.time(), "error": None if state == QUEUED else error}
         if state == DONE:
             fields["progress"] = 1.0
         self.db.update_scan(self.id, **fields)
@@ -831,14 +839,19 @@ class Scan:
                 log.warning("vídeo da passagem %d falhou: %s", passage_id, exc)
             finally:
                 es.unlink(missing_ok=True)
+        await self.db.passage_ready(passage_id)
 
     def write_progress(self, force: bool = False) -> None:
         now = time.monotonic()
         if not force and now - self.last_write < PROGRESS_EVERY:
             return
         self.last_write = now
-        if self.db.scan_state(self.id) == CANCELLING:
+        state, runner = self.db.scan_control(self.id)
+        if state == CANCELLING:
             self.cancelled = True
+        elif runner and runner != self.runner and not self.cancelled:
+            log.info("busca %d passou para o %s: parando aqui", self.id, runner.upper())
+            self.cancelled = self.handoff = True
         total = sum(p.seconds for p in self.cams.values()) or 1.0
         done = sum(min(p.done, p.seconds) for p in self.cams.values())
         elapsed = now - self.started
@@ -849,6 +862,7 @@ class Scan:
             "speed_mbs": round(self.downloaded / 1e6 / max(elapsed, 1), 2),
             "eta": round((total - done) / rate) if rate else None,
             "eta_text": eta_text((total - done) / rate) if rate else "calculando…",
+            "pace": round(rate, 1) if rate else None,  # segundos de vídeo analisados por segundo
             "detect_ms": round(self.stats.detect_seconds / self.stats.detections * 1000) if self.stats.detections else None,
         }
         self.db.update_scan(self.id, progress=round(progress, 4), detail=detail)
@@ -899,7 +913,7 @@ class Worker:
         photos = asyncio.create_task(self._photos())
         try:
             while True:
-                scan = self.db.next_scan() if self.models else None
+                scan = self.db.next_scan("pi") if self.models else None
                 if scan is None:
                     await asyncio.sleep(3)
                     continue
@@ -909,8 +923,8 @@ class Worker:
             photos.cancel()
 
     async def run_scan(self, scan: dict) -> None:
-        if not self.db.claim_scan(scan["id"]):
-            return  # cancelada entre a fila e aqui
+        if not self.db.claim_scan(scan["id"], "pi"):
+            return  # cancelada (ou passada para o PC) entre a fila e aqui
         self.current = Scan(self, scan)
         self.heartbeat()
         log.info("busca %d: câmeras %s, %s a %s", scan["id"], scan["cameras"], scan["begin"], scan["end"])
@@ -958,6 +972,8 @@ class Worker:
 
 
 def run_worker(cfg: Config) -> None:
+    import fcntl  # só no Pi (Linux); o modo PC (pc.py) não passa por aqui
+
     # Um serviço só: um segundo devolveria para a fila a busca que o primeiro está fazendo.
     lock_path = cfg.data_dir / "pessoas" / "servico.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
