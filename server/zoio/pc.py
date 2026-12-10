@@ -42,7 +42,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from . import __version__, dvrip
+from . import __version__, disco, dvrip
 from .config import Config
 from .devices import PC_ROLE, b64u, fingerprint, login_message
 from .pessoas import CANCELLING, DONE, FAILED, LEASE_HEADER, QUEUED, RUNNING, eta_text
@@ -56,6 +56,8 @@ OFFLINE_RETRY = 30.0
 PROGRESS_EVERY = 2.0
 REPORT_EVERY = 30.0  # uma linha de andamento na janela
 UPLOAD_QUEUE = 20  # pessoas esperando para ir ao Pi; cheia, a análise espera
+PI_FULL = 507  # o Pi responde isto quando o cartão dele está sem a folga livre
+RETRY_FIRST = 2.0  # envio que falhou: espera isto, e dobra a cada vez até RETRY_MAX
 RETRY_MAX = 60.0
 NET_ERRORS = (aiohttp.ClientError, OSError, asyncio.TimeoutError)
 
@@ -268,6 +270,8 @@ class RemoteDB:
         self.sent: dict = {}
         self.final: dict | None = None
         self.offline_since: float | None = None
+        self.pi_full = False  # o cartão do Pi está cheio: as pessoas esperam aqui
+        self.waiting = None  # função chamada enquanto espera o Pi (para o vigia não achar que travou)
         self.sent_bytes = 0
         self.lock = asyncio.Lock()  # um andamento por vez, na ordem
 
@@ -349,7 +353,7 @@ class RemoteDB:
                 fd.add_field(kind, path.read_bytes(), filename=path.name, content_type="video/mp4" if kind == "video" else "image/jpeg")
             return fd
 
-        delay = 2.0
+        delay = RETRY_FIRST
         while not self.lost:
             try:
                 status, body = await self.server.request("POST", f"{self.api}/passagens", form=form, lease=self.lease)
@@ -358,14 +362,20 @@ class RemoteDB:
             else:
                 if status == 200:
                     self._online()
+                    self._pi_room()
                     self.sent_bytes += sum(path.stat().st_size for _, path in files) + len(meta)
                     return
                 if status == 409:
                     self.lose()
                     return
-                if 400 <= status < 500:
+                if status == PI_FULL:
+                    self._pi_full()
+                elif 400 <= status < 500:
                     raise RuntimeError(f"o Zóio recusou a passagem ({status}): {body}")
-                log.warning("o Zóio respondeu %s ao receber uma pessoa; tento de novo", status)
+                else:
+                    log.warning("o Zóio respondeu %s ao receber uma pessoa; tento de novo", status)
+            if self.waiting:
+                self.waiting()
             await asyncio.sleep(delay)
             delay = min(delay * 2, RETRY_MAX)
 
@@ -396,6 +406,17 @@ class RemoteDB:
         if self.offline_since is not None:
             say("Contato com o Zóio de volta.")
             self.offline_since = None
+
+    def _pi_full(self) -> None:
+        if not self.pi_full:
+            say("O cartão do Pi está quase cheio: as pessoas achadas esperam aqui no PC até liberar espaço lá. "
+                "Libere espaço no Pi (ou apague buscas antigas no app) que o envio continua sozinho.")
+        self.pi_full = True
+
+    def _pi_room(self) -> None:
+        if self.pi_full:
+            say("Espaço no Pi de volta: mandando as pessoas que estavam esperando.")
+        self.pi_full = False
 
     def ready_snapshot(self) -> dict:
         """Junta os andamentos cujas passagens já chegaram ao Pi."""
@@ -428,7 +449,10 @@ class RemoteDB:
         if status != 200 or not isinstance(data, dict):
             if body:
                 self.snapshots.insert(0, (0, body))
-            log.warning("o Zóio respondeu %s ao andamento: %s", status, data)
+            if status == PI_FULL:
+                self._pi_full()
+            else:
+                log.warning("o Zóio respondeu %s ao andamento: %s", status, data)
             return
         self._online()
         self.sent.update(body)
@@ -452,7 +476,10 @@ class RemoteDB:
                 if status == 409:
                     self.lose()
                     return None
-                log.warning("o Zóio respondeu %s ao fim da busca: %s", status, data)
+                if status == PI_FULL:
+                    self._pi_full()
+                else:
+                    log.warning("o Zóio respondeu %s ao fim da busca: %s", status, data)
             await asyncio.sleep(min(2 ** attempt, RETRY_MAX))
         return None
 
@@ -502,6 +529,8 @@ class PcWorker:
         }
 
     async def run(self, once: bool = False) -> None:
+        # Restos de uma busca que não terminou (o PC desligou no meio): só ocupam espaço.
+        shutil.rmtree(self.cfg.data_dir / "pessoas" / "rolo", ignore_errors=True)
         waiting = False
         offline = False
         while True:
@@ -548,6 +577,9 @@ class PcWorker:
         self.current = db
         cfg = replace(self.cfg, video_aspect=aspect)  # o vídeo curto sai como o Pi faria
         job = Scan(SimpleNamespace(cfg=cfg, db=db, models=self.models, pool=self.pool), scan)
+        # Esperando o Pi (fora do ar ou com o cartão cheio) com a fila de envio cheia, a análise
+        # fica parada de propósito: o vigia não pode achar que travou e recomeçar o programa.
+        db.waiting = lambda: setattr(job, "moved", time.monotonic())
         cams = ", ".join(str(c) for c in scan["cameras"])
         resumed = " (continuando de onde parou)" if any(p.until for p in job.cams.values()) else ""
         say(f"Busca {scan['id']}: câmeras {cams}, de {scan['begin'][:16]} a {scan['end'][:16]}{resumed}.")
@@ -558,8 +590,12 @@ class PcWorker:
             try:
                 await job.run()
             except Exception as exc:
-                log.exception("busca %d falhou", scan["id"])
-                db.final = {"state": FAILED, "error": str(exc) or exc.__class__.__name__}
+                if disco.is_full(exc):  # o disco do PC encheu: devolve para a fila e continua depois
+                    say(f"O disco do PC encheu ({exc}). A busca volta para a fila e continua de onde parou quando liberar espaço.")
+                    db.final = {"state": QUEUED, "error": None}
+                else:
+                    log.exception("busca %d falhou", scan["id"])
+                    db.final = {"state": FAILED, "error": str(exc) or exc.__class__.__name__}
             await db.drain()
             reporter.cancel()  # daqui em diante, só o fim (um andamento atrasado chegaria depois dele)
             await asyncio.gather(reporter, return_exceptions=True)

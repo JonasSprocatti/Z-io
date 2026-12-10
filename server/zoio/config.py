@@ -81,6 +81,9 @@ class Config:
     notify_channels: set[int] = field(default_factory=set)  # vazio = todas
     notify_cooldown: int = 300
     cache_max_mb: int = 2048
+    # Folga livre no cartão (disco.py): abaixo dela, o Zóio apaga as cópias de gravações do
+    # app; se ainda faltar, a busca de pessoas espera e o app não abre gravação nova.
+    min_free_mb: int = 1000
     # Proporção da imagem na tela. O DVR manda o sub (352x240) e os canais em
     # 1080N (960x1080) "espremidos", e a câmera é 16:9. None = como chega.
     video_aspect: str | None = "16:9"
@@ -102,6 +105,10 @@ class Config:
     pessoas_max_mb: int = 3000  # espaço para os vídeos curtos das buscas
     # Modo PC: endereço do Zóio (o do app, pelo Tailscale) para o PC de casa pegar as buscas
     pessoas_server: str | None = None
+
+    @property
+    def min_free(self) -> int:
+        return max(0, self.min_free_mb) * 1024 * 1024
 
     @property
     def gate_enabled(self) -> bool:
@@ -205,6 +212,7 @@ def load(env_file: str | None = None) -> Config:
         notify_channels=_int_set(env.get("ZOIO_NOTIFY_CHANNELS", "")),
         notify_cooldown=int(env.get("ZOIO_NOTIFY_COOLDOWN", "300")),
         cache_max_mb=int(env.get("ZOIO_CACHE_MAX_MB", "2048")),
+        min_free_mb=int(env.get("ZOIO_MIN_FREE_MB") or "1000"),
         video_aspect=_aspect(env.get("ZOIO_VIDEO_ASPECT") or "16:9"),
         push_contact=env.get("ZOIO_PUSH_CONTACT", "mailto:zoio@localhost"),
         gate_host=env.get("ZOIO_GATE_HOST") or None,

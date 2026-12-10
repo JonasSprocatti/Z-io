@@ -4,8 +4,10 @@ import asyncio
 import base64
 import json
 import shutil
+import sqlite3
 import subprocess
 import time
+from collections import namedtuple
 from dataclasses import replace
 
 import pytest
@@ -13,7 +15,7 @@ from aiohttp import FormData
 from aiohttp.test_utils import TestServer
 
 from test_devices import Phone, pair_admin
-from zoio import config as zconfig
+from zoio import config as zconfig, disco
 from zoio.app import create_app
 from zoio.pessoas import CANCELLED, CANCELLING, DONE, LEASE_HEADER, PC_KEY, QUEUED, RUNNING, Pessoas, PessoasError
 from zoio.store import Store
@@ -287,6 +289,44 @@ async def test_moving_a_running_pc_scan_back_to_the_pi(client):
     assert (await (await client.post(f"/api/pessoas/pc/buscas/{scan2['id']}/fim", json={"state": QUEUED}, headers=h)).json()) == {"state": CANCELLED}
 
 
+Usage = namedtuple("Usage", "total used free")
+
+
+async def test_pi_with_little_space_holds_the_passages_on_the_pc(client, monkeypatch):
+    admin = await pair_admin(client)
+    pc = await pair_pc(client)
+    scan = await (await client.post("/api/pessoas/buscas", json={"cameras": [2], "begin": "2026-12-08 14:00", "end": "2026-12-08 15:00", "runner": "pc"}, headers=admin.h)).json()
+    took = await (await client.post("/api/pessoas/pc/pegar", json={}, headers=pc.h)).json()
+    h = {**pc.h, LEASE_HEADER: took["lease"]}
+    base = f"/api/pessoas/pc/buscas/{scan['id']}"
+    client.app["zoio_cfg"].min_free_mb = 100
+    free = {"n": 10 * 10**6}
+    monkeypatch.setattr(disco.shutil, "disk_usage", lambda path: Usage(16 * 10**9, 16 * 10**9 - free["n"], free["n"]))
+    resp = await client.post(f"{base}/passagens", data=passage_form(), headers=h)
+    assert resp.status == 507 and (await resp.json()) == {"error": "sem_espaco"}
+    assert client.pessoas.scan(scan["id"])["total"] == 0
+    status = await (await client.get("/api/status", headers=admin.h)).json()
+    assert status["disk"] == {"free": 10 * 10**6, "total": 16 * 10**9, "reserve": 100 * disco.MB, "low": True}
+    assert (await (await client.get(f"/api/pessoas/buscas/{scan['id']}", headers=admin.h)).json())["disk"]["low"]
+    free["n"] = 10 * 10**9
+    assert (await client.post(f"{base}/passagens", data=passage_form(), headers=h)).status == 200
+
+
+async def test_full_card_gets_a_clear_answer_and_the_app_still_opens(client, monkeypatch):
+    admin = await pair_admin(client)
+
+    def full(*args, **kw):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(client.pessoas, "create_scan", full)
+    resp = await client.post("/api/pessoas/buscas", json={"cameras": [2], "begin": "2026-12-08 14:00", "end": "2026-12-08 15:00"}, headers=admin.h)
+    assert resp.status == 507 and "cartão do Pi está cheio" in await resp.text()
+    # anotar o uso da sessão também falha com o cartão cheio: o app abre mesmo assim
+    monkeypatch.setattr(client.store, "update_device", full)
+    client.devices._last_seen.clear()
+    assert (await client.get("/api/pessoas", headers=admin.h)).status == 200
+
+
 # ---------------------------------------------------------------- o programa do PC contra o Pi de verdade
 
 np = pytest.importorskip("numpy")
@@ -437,6 +477,29 @@ def test_progress_never_runs_ahead_of_the_uploads(tmp_path):
     assert rdb.ready_snapshot() == {"progress": 0.5, "detail": {"n": 2}}
     rdb.update_scan(1, state=DONE, finished_at=1, error=None)
     assert rdb.final == {"state": DONE, "error": None}
+
+
+async def test_passages_wait_on_the_pc_while_the_pi_card_is_full(tmp_path, monkeypatch):
+    said: list = []
+    monkeypatch.setattr(zpc, "say", said.append)
+    monkeypatch.setattr(zpc, "RETRY_FIRST", 0.01)
+    answers = [(507, "cheio"), (507, "cheio"), (507, "cheio"), (200, {"id": 1})]
+
+    class Pi:
+        async def request(self, method, path, **kw):
+            return answers.pop(0)
+
+    rdb = zpc.RemoteDB(Pi(), {"id": 1}, "x", tmp_path)
+    waits: list = []
+    rdb.waiting = lambda: waits.append(1)  # o PC marca a busca como viva: o vigia não recomeça o programa
+    rdb.update_scan(1, progress=0.1, detail={"n": 1})
+    await rdb.flush()
+    assert rdb.snapshots == [(0, {"progress": 0.1, "detail": {"n": 1}})]  # o andamento fica para depois
+    pid = rdb.add_passage(1, 2, begin="2026-12-08 14:00:06", end="2026-12-08 14:00:30", seconds=24.0, sightings=12, score=0.9, stayed=1, still=0, night=0, clip=0, box=None, file=None, appearance=None)
+    await rdb.upload(pid)
+    assert len(waits) == 2 and not answers and not rdb.pi_full
+    assert sum("cartão do Pi está quase cheio" in line for line in said) == 1  # avisa uma vez só
+    assert "Espaço no Pi de volta" in said[-1]
 
 
 async def test_remux_without_ffmpeg(tmp_path, box_video, monkeypatch):  # noqa: F811

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import secrets
 import time
 from dataclasses import dataclass
@@ -26,7 +27,10 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
+from . import disco
 from .store import Store
+
+log = logging.getLogger(__name__)
 
 PENDING, APPROVED, REVOKED = "pending", "approved", "revoked"
 # Papel do aparelho. Vazio: celular ou navegador comum. 'pc': o programa do PC de
@@ -254,13 +258,20 @@ class Devices:
         device = self.store.device(row["device_id"])
         if device is None or device["status"] != APPROVED:
             return None
-        # Renova no máximo uma vez por dia para não escrever a cada pedido.
-        if row["expires_at"] - now < self.session_seconds - 86400:
-            row["expires_at"] = now + self.session_seconds
-            self.store.extend_session(token_hash, row["expires_at"])
-        if now - self._last_seen.get(device["id"], 0) > LAST_SEEN_EVERY:
-            self._last_seen[device["id"]] = now
-            self.store.update_device(device["id"], last_seen=now)
+        # Renova no máximo uma vez por dia para não escrever a cada pedido. Com o cartão
+        # cheio, essas anotações ficam para depois: o app continua abrindo (e mostra o aviso).
+        try:
+            if row["expires_at"] - now < self.session_seconds - 86400:
+                self.store.extend_session(token_hash, now + self.session_seconds)
+                row["expires_at"] = now + self.session_seconds
+            if now - self._last_seen.get(device["id"], 0) > LAST_SEEN_EVERY:
+                self._last_seen[device["id"]] = now
+                self.store.update_device(device["id"], last_seen=now)
+        except Exception as exc:
+            if not disco.is_full(exc):
+                raise
+            disco.rollback(self.store.db)
+            log.warning("cartão cheio: não anotei o uso da sessão (%s)", exc)
         return Session(device, token_hash, row["expires_at"])
 
     def close_session(self, token_hash: str) -> None:

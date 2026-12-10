@@ -2,10 +2,13 @@
 
 import asyncio
 import dataclasses
+import errno
 import json
+import sqlite3
 import subprocess
 import threading
 import time
+from collections import namedtuple
 from datetime import datetime
 from pathlib import Path
 
@@ -16,9 +19,9 @@ pytest.importorskip("av")
 pytest.importorskip("PIL")
 
 from fake_dvr import FakeDVR, wrap_timed  # noqa: E402
-from zoio import analise  # noqa: E402
+from zoio import analise, disco  # noqa: E402
 from zoio.analise import Detection, Spool, Tracker, Worker, clip_ranges  # noqa: E402
-from zoio.pessoas import DONE, PHOTO_NO_FACE, PHOTO_READY  # noqa: E402
+from zoio.pessoas import DONE, PHOTO_NO_FACE, PHOTO_READY, QUEUED, RUNNING  # noqa: E402
 from zoio.xmstream import Frame  # noqa: E402
 
 START = datetime(2026, 12, 8, 14, 0, 0)
@@ -87,6 +90,26 @@ def test_spool_extract_and_trim(tmp_path):
     assert spool.extract([(110, 111)], out)
     spool.close()
     assert not (tmp_path / "rolo").exists()
+
+
+def test_spool_does_not_repeat_video_when_the_download_restarts(tmp_path):
+    # O download caiu no meio do arquivo (DVR ou disco cheio) e recomeça do início: o que
+    # já estava no rolo não entra de novo, e o último GOP (cortado no meio) entra inteiro.
+    spool = Spool(tmp_path / "rolo")
+    for sec in (0, 2, 4):
+        spool.add(Frame(True, f"I{sec};".encode()), float(sec))
+        spool.add(Frame(False, b"p;"), None)
+    spool.add(Frame(False, b"p;"), None)  # o GOP das 4 tinha mais um quadro, que não chegou
+    spool.restart()
+    for sec in (0, 2, 4, 6):
+        spool.add(Frame(True, f"I{sec};".encode()), float(sec))
+        spool.add(Frame(False, b"p;"), None)
+        if sec == 4:
+            spool.add(Frame(False, b"P;"), None)
+    out = tmp_path / "x.es"
+    assert spool.extract([(0, 7)], out)
+    assert out.read_bytes() == b"I0;p;I2;p;I4;p;P;I6;p;"
+    spool.close()
 
 
 class WhiteBoxDetector:
@@ -188,6 +211,19 @@ async def test_scan_without_recordings_and_dvr_down(make_cfg):
     assert scan["state"] == "erro" and "câmera 1" in scan["error"]
 
 
+Usage = namedtuple("Usage", "total used free")
+
+
+class Disk:
+    """Espaço livre de mentira, que o teste muda no meio da busca."""
+
+    def __init__(self, free: int):
+        self.free = free
+
+    def __call__(self, path):
+        return Usage(16 * 10**9, 16 * 10**9 - self.free, self.free)
+
+
 def box_files(rec, *begins):
     return [
         {"Channel": 1, "FileName": f"/idea0/2026-12-08/002/{b[11:].replace(':', '.')}-x[R][@{i}][0].h264", "BeginTime": b,
@@ -259,6 +295,109 @@ async def test_stalled_scan_is_restarted_and_a_point_that_hangs_twice_is_skipped
         path.write_text(broken)
         job = analise.Scan(worker, {"id": 7, "begin": "2026-12-08 14:00:00", "end": "2026-12-08 15:00:00", "min_stay": 15, "cameras": [2], "detail": detail})
         assert job.cams[2].until == until and not job.cams[2].errors
+
+
+async def test_scan_waits_for_free_space_and_then_continues(box_video, make_cfg, monkeypatch):
+    # Abaixo da folga, a busca apaga as cópias de gravações do app, não baixa mais nada e
+    # avisa no andamento; com espaço de volta, continua. O vigia não confunde com travar.
+    exits = []
+    monkeypatch.setattr(analise, "_exit", exits.append)
+    monkeypatch.setattr(analise, "STALL_LIMIT", 0.8)
+    monkeypatch.setattr(analise, "STALL_CHECK", 0.05)
+    monkeypatch.setattr(analise, "SPACE_WAIT", 0.05)
+    monkeypatch.setattr(analise, "SPACE_EVERY", 0.0)
+    disk = Disk(free=10 * 10**6)
+    monkeypatch.setattr(disco.shutil, "disk_usage", disk)
+    rec = wrap_timed(box_video, START)
+    dvr = await FakeDVR(files=box_files(rec, "2026-12-08 14:00:00"), recording=rec).start()
+    try:
+        cfg = make_cfg(dvr.port, min_free_mb=100)
+        cached = cfg.data_dir / "clips" / f"{'0' * 16}.mp4"  # gravação aberta no app: é só cache
+        cached.parent.mkdir(parents=True)
+        cached.write_bytes(b"x")
+        worker = Worker(cfg, models=FakeModels())
+        scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
+        task = asyncio.create_task(worker.run_scan(worker.db.scan(scan["id"])))
+        deadline = time.monotonic() + 10
+        while not worker.db.scan(scan["id"])["detail"].get("space"):
+            assert time.monotonic() < deadline and not task.done()
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(1.2)  # mais que o vigia (0,8 s aqui) aguenta parado
+        waiting = worker.db.scan(scan["id"])
+        assert waiting["state"] == RUNNING and waiting["idle"] < 1
+        assert waiting["detail"]["space"] == {"free": 10 * 10**6, "reserve": 100 * disco.MB, "where": "pi"}
+        assert waiting["detail"]["cameras"]["2"]["received"] == 0 and waiting["total"] == 0
+        assert not cached.exists()
+        disk.free = 10 * 10**9
+        await asyncio.wait_for(task, 20)
+    finally:
+        await dvr.stop()
+    final = worker.db.scan(scan["id"])
+    assert final["state"] == DONE and final["detail"]["space"] is None
+    assert final["total"] == 1 and not final["detail"]["cameras"]["2"]["errors"]
+    assert exits == []
+
+
+async def test_disk_full_in_the_middle_of_a_file_is_not_a_failure(box_video, make_cfg, monkeypatch):
+    # O disco encheu no meio do download (sem dar tempo de ver antes): espera e baixa o mesmo
+    # arquivo de novo, sem contar como tentativa e sem repetir vídeo no recorte.
+    monkeypatch.setattr(analise, "SPACE_WAIT", 0.05)
+    real_add = Spool.add
+    calls = []
+
+    def add(self, frame, ts):
+        calls.append(ts)
+        if len(calls) == 150:  # ~10 s de vídeo: a pessoa já está na cena
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_add(self, frame, ts)
+
+    monkeypatch.setattr(Spool, "add", add)
+    rec = wrap_timed(box_video, START)
+    dvr = await FakeDVR(files=box_files(rec, "2026-12-08 14:00:00"), recording=rec).start()
+    try:
+        worker = Worker(make_cfg(dvr.port), models=FakeModels())
+        scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
+        await worker.run_scan(worker.db.scan(scan["id"]))
+    finally:
+        await dvr.stop()
+    final = worker.db.scan(scan["id"])
+    assert final["state"] == DONE and not final["detail"]["cameras"]["2"]["errors"]
+    assert len(calls) > 600  # baixou o arquivo de novo
+    (p,) = worker.db.passages(scan["id"], "todas")
+    assert p["begin"] == "2026-12-08 14:00:06" and p["end"] == "2026-12-08 14:00:30" and p["clip"] == 1
+    probe = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "default=nw=1:nk=1", str(worker.db.passage_path(p["id"], "video"))],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert int(probe) % 30 == 0 and int(probe) <= 38 * 15  # GOPs inteiros de 2 s, nenhum repetido
+
+
+async def test_disk_full_for_the_database_puts_the_scan_back_in_line(make_cfg, monkeypatch):
+    # Cheio até para o banco: a busca não vira "erro"; volta para a fila quando o serviço retoma.
+    worker = Worker(make_cfg(1), models=FakeModels())
+    scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
+
+    async def full(self):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(analise.Scan, "run", full)
+    with pytest.raises(sqlite3.OperationalError):
+        await worker.run_scan(worker.db.scan(scan["id"]))
+    assert worker.db.scan(scan["id"])["state"] == RUNNING
+    worker.db.recover()
+    assert worker.db.scan(scan["id"])["state"] == QUEUED
+
+
+def test_leftovers_of_a_scan_that_did_not_finish_are_removed(make_cfg):
+    worker = Worker(make_cfg(1), models=FakeModels())
+    spool = worker.db.dir / "rolo" / "3-2" / "000000.es"
+    half = worker.db.dir / "buscas" / "3" / "9.es"
+    video = worker.db.dir / "buscas" / "3" / "9.mp4"
+    for path in (spool, half, video):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x")
+    worker.clean_leftovers()
+    assert not spool.exists() and not half.exists() and video.exists()
 
 
 def test_stall_on_the_pc_writes_the_details_to_a_file(make_cfg, monkeypatch):

@@ -71,7 +71,7 @@ Funciona no Android, no iPhone, no computador e em qualquer navegador, porque é
 
 - **Ao vivo.** O go2rtc pega o RTSP do DVR e entrega ao navegador por MSE/HLS, sem recodificar, porque o Pi 3B não aguentaria. A grade usa o fluxo secundário e a tela cheia usa o principal. O go2rtc só puxa do DVR o que alguém está assistindo.
 - **Imagem 16:9.** O DVR manda a imagem "espremida" (352x240 no secundário, 960x1080 nos canais 1080N). O app estica para 16:9, e os MP4 baixados já saem na proporção certa (`ZOIO_VIDEO_ASPECT`).
-- **Gravações.** O Zóio busca os arquivos no DVR pelo protocolo DVRIP (porta 34567), baixa o trecho escolhido e converte para MP4 com o ffmpeg, sem recodificar. Os vídeos ficam num cache no Pi com limite de espaço.
+- **Gravações.** O Zóio busca os arquivos no DVR pelo protocolo DVRIP (porta 34567), baixa o trecho escolhido e converte para MP4 com o ffmpeg, sem recodificar. Os vídeos ficam num cache no Pi com limite de espaço, e são os primeiros a sair quando o cartão fica sem folga (veja [Cartão do Pi cheio](#cartão-do-pi-cheio)).
 - **Alertas.** O Zóio fica inscrito nos alarmes de movimento do próprio DVR. Cada alerta aparece na hora nas telas abertas e vira uma notificação push cifrada de ponta a ponta.
 - **Pessoas.** Um serviço separado, com prioridade baixa, baixa as gravações do período pelo DVRIP e olha só os quadros completos (um a cada ~2 s): detector de pessoas (YOLO26n), acompanhamento de cada pessoa, rosto (YuNet e SFace) e cor da roupa, tudo no próprio Pi com o ONNX Runtime. Nada vai para a nuvem.
 - **Portaria.** O Zóio mantém uma conexão sempre aberta com a placa do portão pela API nativa do ESPHome, cifrada. Durante uma conversa, o áudio vai do celular ao Pi pelo WebSocket e do Pi à placa por UDP cifrado.
@@ -155,6 +155,7 @@ Fica em `/etc/zoio/zoio.env`, legível só pelo serviço. Depois de mudar, rode 
 | `ZOIO_NOTIFY_COOLDOWN` | Segundos entre duas notificações da mesma câmera | `300` |
 | `ZOIO_VIDEO_ASPECT` | Proporção da imagem; `original` mostra como o DVR manda | `16:9` |
 | `ZOIO_CACHE_MAX_MB` | Espaço máximo dos vídeos baixados (os mais antigos saem primeiro) | `2048` |
+| `ZOIO_MIN_FREE_MB` | Espaço que o Zóio deixa sempre livre no cartão (veja [Cartão do Pi cheio](#cartão-do-pi-cheio)) | `1000` |
 | `ZOIO_PESSOAS_THREADS` | Núcleos do processador que a busca de pessoas usa | `3` |
 | `ZOIO_PESSOAS_MAX_MB` | Espaço máximo dos vídeos das buscas de pessoas (os das buscas mais antigas saem primeiro) | `3000` |
 | `ZOIO_PUSH_CONTACT` | Contato enviado aos serviços de push | `mailto:zoio@localhost` |
@@ -365,7 +366,7 @@ O atalho `sudo zoio` roda os comandos como o usuário do serviço:
 | `sudo zoio portao acionar garagem_N` | Um pulso na botoeira da garagem |
 | `sudo zoio portao radio [--segundos N]` | Mostra os códigos de 433 MHz que a placa escuta |
 | `sudo zoio pessoas buscar --cameras 2,7 --inicio "AAAA-MM-DD HH:MM" --fim "..."` | Procura pessoas num período (`--minimo N`: segundos para contar como "parou"; `--pc`: analisa no PC de casa) |
-| `sudo zoio pessoas estado [N]` | Andamento das buscas, há quanto tempo cada uma não avança e se o PC de casa está ligado |
+| `sudo zoio pessoas estado [N]` | Andamento das buscas, há quanto tempo cada uma não avança, se o PC de casa está ligado e o espaço livre no cartão |
 | `sudo zoio pessoas resultado N [--todas]` | Quem parou (ou todo mundo) na busca N |
 | `sudo zoio pessoas parar N` | Cancela a busca N |
 | `sudo zoio pessoas testar` | Carrega os modelos e mede a velocidade no Pi |
@@ -406,6 +407,28 @@ O app nos aparelhos se atualiza sozinho na próxima vez que for aberto. A versã
 | Busca de pessoas parada na fila | Na fila do Pi: o serviço `zoio-pessoas` não está rodando (`sudo systemctl status zoio-pessoas`). Na fila do PC: abra o atalho **Zoio no PC**. Mais em [docs/pessoas.md](docs/pessoas.md#problemas-comuns). |
 | Busca de pessoas lenta demais | No Pi 3 é normal. Passe a busca para o PC de casa (botão na tela da busca). |
 | Busca de pessoas "Sem avançar há..." | Nada andou nesse tempo. Com 15 minutos parada, a análise recomeça sozinha de onde parou (no Pi pelo systemd, no PC pelo atalho). O motivo fica em `journalctl -u zoio-pessoas -n 80`. |
+| `No space left on device` (no `git pull`, por exemplo) ou "Cartão do Pi quase cheio" no app | Veja [Cartão do Pi cheio](#cartão-do-pi-cheio). |
+
+### Cartão do Pi cheio
+
+Com o cartão cheio nada funciona direito: o banco não grava, a busca de pessoas para no meio e nem o `git pull` da atualização roda (`No space left on device`). Por isso o Zóio deixa sempre uma folga livre (`ZOIO_MIN_FREE_MB`, 1000 MB):
+
+- antes de baixar ou gravar vídeo, ele confere o espaço e, se faltar, apaga as cópias de gravações abertas no app, das mais antigas para as mais novas (o app baixa de novo do DVR se alguém abrir outra vez);
+- se ainda faltar, o app não baixa gravação nova e a busca de pessoas espera, sem perder o que já fez, e continua sozinha quando liberar espaço. O app avisa no alto da tela, e o espaço livre aparece em **Ajustes › Servidor**;
+- o resultado das buscas de pessoas o Zóio não apaga por falta de espaço: para liberar esse espaço, apague buscas antigas na aba **Pessoas**.
+
+Para ver o que ocupa o cartão e liberar espaço no Pi:
+
+```bash
+df -h /                                                         # espaço livre
+sudo du -xh --max-depth=2 / 2>/dev/null | sort -h | tail -n 15  # as pastas maiores
+sudo sh -c 'du -sh /var/lib/zoio/*'                             # o que é do Zóio
+sudo sh -c 'rm -rf /var/lib/zoio/clips/*'                       # cópias de gravações (o app baixa de novo)
+sudo apt clean                                                  # pacotes que o apt já instalou
+sudo journalctl --vacuum-size=100M                              # registros antigos do sistema
+```
+
+Depois rode a atualização de novo (`git pull` e `sudo ./deploy/install.sh`).
 
 ## Segurança
 
@@ -427,7 +450,7 @@ pip install -e '.[test,pessoas]'
 pytest
 ```
 
-Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API) e o modo PC (o programa do PC contra um Pi de verdade em HTTP, a busca passando do Pi para o PC no meio, o vigia que recomeça uma análise travada, contrato, permissões do aparelho do PC e o vídeo sem ffmpeg). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
+Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API) e o modo PC (o programa do PC contra um Pi de verdade em HTTP, a busca passando do Pi para o PC no meio, o vigia que recomeça uma análise travada, contrato, permissões do aparelho do PC e o vídeo sem ffmpeg) e o espaço livre (a folga no cartão, o cache que sai primeiro, a busca que espera espaço e o disco cheio no meio de um download). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
 
 No GitHub rodam dois fluxos: [`testes`](.github/workflows/testes.yml) (pytest no Python 3.10 e 3.12, mais a sintaxe do instalador) e [`firmware`](.github/workflows/firmware.yml) (compila o firmware do porteiro nas variantes com fio e com rádio).
 

@@ -38,7 +38,7 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import __version__, dvrip
+from . import __version__, disco, dvrip
 from .clips import remux
 from .config import Config
 from .pessoas import (
@@ -75,6 +75,9 @@ STALL_CHECK = 30.0
 STALL_EXIT = 75
 STALL_SKIP = 60.0  # travou duas vezes no mesmo ponto: pula esse tanto de vídeo
 STALL_FILE = "travou.json"
+# Espaço livre (disco.py): abaixo da folga, a busca espera em vez de encher o cartão.
+SPACE_EVERY = 5.0  # confere o espaço livre no máximo a cada tantos segundos
+SPACE_WAIT = 30.0  # sem espaço: espera tanto e confere de novo
 _exit = os._exit  # os testes trocam
 
 EPOCH = datetime(1970, 1, 1)
@@ -152,15 +155,24 @@ class Spool:
         self.fh = None
         self.next_id = 0
         self.skipping = True
+        self.resume: float | None = None  # baixando o mesmo arquivo de novo: o que vem antes disto já está no rolo
         self.keep: list[tuple[float, float]] = []  # trechos que a análise ainda vai querer (atualizado por ela)
+
+    def restart(self) -> None:
+        """O download do arquivo recomeça do início (caiu no meio): o que já está no rolo não
+        entra de novo, e o último GOP, que pode ter ficado pela metade, entra de novo inteiro."""
+        self.skipping = True
+        if self.gops:
+            self.resume = self.gops.pop().time
 
     def add(self, frame: Frame, ts: float | None) -> None:
         if frame.key:
             # Sem hora, ou repetido (o download recomeçou do início do arquivo): fica de fora.
-            if ts is None or (self.gops and ts < self.gops[-1].time):
+            if ts is None or (self.gops and ts < self.gops[-1].time) or (self.resume is not None and ts < self.resume):
                 self.skipping = True
                 return
             self.skipping = False
+            self.resume = None
             if self.gops and self.gops[-1].end is None:  # um buraco na gravação não estica o GOP anterior
                 prev = self.gops[-1]
                 prev.end = ts if ts - prev.time <= 10 else prev.time + 2.0
@@ -602,6 +614,7 @@ class CameraProgress:
         self.errors: list[str] = []
         self.fixed: float | None = None  # câmera que ficou pronta antes de a busca ser retomada
         self.base = 0.0  # vídeo já analisado antes desta vez (busca retomada): fica fora do ritmo
+        self.listed = False  # já listou as gravações desta vez (a câmera pode recomeçar, sem espaço)
 
     @property
     def seconds(self) -> float:
@@ -624,6 +637,10 @@ class CameraProgress:
             "seconds": round(self.seconds), "done": round(self.done), "until": fmt(self.until) if self.until else None,
             "people": self.people, "stayed": self.stayed, "errors": self.errors[-5:],
         }
+
+
+class NoSpace(Exception):
+    """Abaixo da folga livre (disco.py): a busca para de baixar e espera liberar espaço."""
 
 
 class Scan:
@@ -657,6 +674,10 @@ class Scan:
         self.current: int | None = None  # câmera em andamento
         self.downloaded = 0
         self.last_write = 0.0
+        self.space: dict | None = None  # esperando liberar espaço (vai no andamento: o app avisa)
+        self.space_at: float | None = None
+        self.space_ok = True
+        self.db_full = False
         self.stats = Stats()
         self.dir = self.db.scan_dir(self.id)
         self._skip_stall()
@@ -725,15 +746,24 @@ class Scan:
                 if prog.state == "erro":
                     failed.append(cam)
                 continue
-            try:
-                await self.camera(cam, prog)
-                # parada no meio: "pronta" faria quem continuar pular o resto desta câmera
-                prog.state = "na fila" if self.handoff else ("cancelada" if self.cancelled else "pronta")
-            except Exception as exc:  # uma câmera com problema não derruba a busca
-                log.exception("busca %d, câmera %d: falhou", self.id, cam)
-                prog.state = "erro"
-                prog.errors.append(str(exc) or exc.__class__.__name__)
-                failed.append(cam)
+            while True:
+                try:
+                    await self.camera(cam, prog)
+                    # parada no meio: "pronta" faria quem continuar pular o resto desta câmera
+                    prog.state = "na fila" if self.handoff else ("cancelada" if self.cancelled else "pronta")
+                except Exception as exc:  # uma câmera com problema não derruba a busca
+                    if disco.is_full(exc) and not self.cancelled:
+                        # o disco encheu no meio: espera liberar e a câmera continua de onde a análise estava
+                        log.warning("busca %d, câmera %d: disco cheio (%s)", self.id, cam, exc)
+                        disco.rollback(getattr(self.db, "db", None))
+                        await self.wait_for_room(full=True)
+                        if not self.cancelled:
+                            continue
+                    log.exception("busca %d, câmera %d: falhou", self.id, cam)
+                    prog.state = "erro"
+                    prog.errors.append(str(exc) or exc.__class__.__name__)
+                    failed.append(cam)
+                break
             self.write_progress(force=True)
         if self.handoff and self.db.scan_control(self.id)[0] == CANCELLING:
             self.handoff = False  # mandaram parar enquanto ela mudava de lugar: para de vez
@@ -774,7 +804,9 @@ class Scan:
         prog.files = len(chosen)
         prog.bytes = sum(_kb(f) for _, _, f in chosen)
         prog.state = "analisando"
-        prog.base = prog.done  # o que já tinha sido analisado antes de retomar
+        if not prog.listed:
+            prog.base = prog.done  # o que já tinha sido analisado antes de retomar
+            prog.listed = True
         if not chosen:
             if not prog.ranges:
                 prog.errors.append("nenhuma gravação nesse período")
@@ -810,18 +842,33 @@ class Scan:
             if self.cancelled or fb > self.end:
                 break
             finished = False
-            for attempt in (1, 2, 3):
+            attempt = 1
+            again = False
+            while True:
                 self.write_progress()  # tentando: não está parado
+                if not self.has_room():
+                    await self.wait_for_room()
+                if self.cancelled:
+                    return
+                if again:
+                    spool.restart()  # o mesmo arquivo de novo, desde o começo
                 try:
                     finished = await self.download_file(prog, entry, spool, queue, state)
                     break
-                except (dvrip.DVRIPError, OSError, asyncio.TimeoutError) as exc:
+                except (dvrip.DVRIPError, OSError, asyncio.TimeoutError, NoSpace) as exc:
+                    again = True
+                    if isinstance(exc, NoSpace) or disco.is_full(exc):
+                        # Sem espaço no meio do arquivo: espera liberar e baixa o mesmo de novo
+                        # (o que já foi analisado fica de fora). Não conta como tentativa.
+                        await self.wait_for_room(full=not isinstance(exc, NoSpace))
+                        continue
                     msg = f"{str(entry.get('BeginTime', '?'))[11:16]}: {exc or exc.__class__.__name__}"
                     log.warning("busca %d, câmera %d, tentativa %d: %s", self.id, cam, attempt, msg)
                     if attempt == 3:
                         prog.errors.append(f"gravação das {msg}")
-                    else:
-                        await asyncio.sleep(5 * attempt)
+                        break
+                    await asyncio.sleep(5 * attempt)
+                    attempt += 1
             if finished:
                 break
 
@@ -838,6 +885,8 @@ class Scan:
                     prog.received += len(chunk)
                     self.downloaded += len(chunk)
                     self.write_progress()  # baixando (de 2 em 2 s): o app vê que não parou
+                    if not self.has_room():  # (de 5 em 5 s) o rolo e os vídeos não podem encher o disco
+                        raise NoSpace()
                     for fr in demux.frames(chunk):
                         if not fr.key:
                             since_key += 1
@@ -886,6 +935,8 @@ class Scan:
     async def save(self, cam: int, prog: CameraProgress, tr: Track, spool: Spool, state: dict, now: float) -> None:
         if not tr.keep():
             return
+        if not self.has_room():
+            await self.wait_for_room()
         still = tr.is_still()
         stayed = tr.seconds >= self.min_stay and not still
         look = tr.look()
@@ -943,8 +994,50 @@ class Scan:
             "eta_text": eta_text((total - done) / rate) if rate else "calculando…",
             "pace": round(rate, 1) if rate else None,  # segundos de vídeo analisados por segundo
             "detect_ms": round(self.stats.detect_seconds / self.stats.detections * 1000) if self.stats.detections else None,
+            "space": self.space,
         }
-        self.db.update_scan(self.id, progress=round(progress, 4), detail=detail)
+        try:
+            self.db.update_scan(self.id, progress=round(progress, 4), detail=detail)
+        except Exception as exc:
+            if not disco.is_full(exc):
+                raise
+            disco.rollback(getattr(self.db, "db", None))
+            if not self.db_full:  # o banco não grava com o disco cheio: a busca espera, sem cair
+                log.warning("busca %d: não consegui gravar o andamento (%s)", self.id, exc)
+            self.db_full = True
+        else:
+            self.db_full = False
+
+    @property
+    def where(self) -> str:
+        return "no disco do PC" if self.cfg.pessoas_server else "no cartão do Pi"
+
+    def has_room(self, force: bool = False) -> bool:
+        """A folga livre está lá? Se não, apaga as cópias de gravações do app (cache) para abrir espaço."""
+        now = time.monotonic()
+        if force or self.space_at is None or now - self.space_at >= SPACE_EVERY:
+            self.space_at = now
+            self.space_ok = disco.make_room(self.cfg.data_dir, self.cfg.min_free) == 0
+        return self.space_ok
+
+    async def wait_for_room(self, full: bool = False) -> None:
+        """Abaixo da folga livre: espera liberar espaço (o app avisa), ou até mandarem parar ou
+        passar a vez. `full`: uma gravação já falhou por disco cheio (espera pelo menos uma vez)."""
+        while not self.cancelled and (full or not self.has_room(force=True)):
+            free = disco.free_bytes(self.cfg.data_dir)
+            if full:  # (agora pode até parecer que tem espaço: outro programa encheu e liberou)
+                log.warning("busca %d: faltou espaço %s ao gravar (agora: %s livres). Esperando para tentar de novo.", self.id, self.where, disco.size_text(free or 0))
+            elif self.space is None:
+                log.warning("busca %d: %s. Esperando liberar espaço para continuar.", self.id, disco.low_text(free, self.cfg.min_free, self.where))
+            full = False
+            self.space = {"free": free, "reserve": self.cfg.min_free, "where": "pc" if self.cfg.pessoas_server else "pi"}
+            self.write_progress(force=True)  # o app mostra, e o vigia vê que a busca não travou
+            await asyncio.sleep(SPACE_WAIT)
+        if self.space is not None:
+            if not self.cancelled:
+                log.info("busca %d: espaço livre de volta, continuando", self.id)
+            self.space = None
+            self.write_progress(force=True)
 
 
 def _read_json(path: Path) -> dict:
@@ -1011,19 +1104,39 @@ class Worker:
         except Exception as exc:
             self.error = f"não consegui carregar os modelos: {exc}"
             log.error("%s", self.error)
-        self.db.recover()
+        self.clean_leftovers()
         beat = asyncio.create_task(self._beat())
         photos = asyncio.create_task(self._photos())
+        recover = True
         try:
             while True:
-                scan = self.db.next_scan("pi") if self.models else None
-                if scan is None:
-                    await asyncio.sleep(3)
-                    continue
-                await self.run_scan(scan)
+                try:
+                    if recover:
+                        self.db.recover()
+                        recover = False
+                    scan = self.db.next_scan("pi") if self.models else None
+                    if scan is None:
+                        await asyncio.sleep(3)
+                        continue
+                    await self.run_scan(scan)
+                except Exception as exc:
+                    if not disco.is_full(exc):
+                        raise
+                    disco.rollback(self.db.db)
+                    # Disco cheio até para o banco: em vez de cair e voltar sem parar, espera.
+                    log.error("o cartão do Pi encheu (%s). Esperando liberar espaço para continuar.", exc)
+                    recover = True  # a busca que estava rodando volta para a fila e continua de onde parou
+                    await asyncio.sleep(SPACE_WAIT)
         finally:
             beat.cancel()
             photos.cancel()
+
+    def clean_leftovers(self) -> None:
+        """Restos de uma busca que não terminou (o serviço caiu ou o Pi desligou no meio):
+        o rolo de vídeo e os recortes pela metade só ocupam espaço."""
+        shutil.rmtree(self.db.dir / "rolo", ignore_errors=True)
+        for leftover in (self.db.dir / "buscas").glob("*/*.es"):
+            leftover.unlink(missing_ok=True)
 
     async def run_scan(self, scan: dict) -> None:
         if not self.db.claim_scan(scan["id"], "pi"):
@@ -1034,6 +1147,8 @@ class Worker:
         try:
             await self.current.run()
         except Exception as exc:
+            if disco.is_full(exc):
+                raise  # disco cheio: run() espera liberar espaço e a busca continua depois
             log.exception("busca %d falhou", scan["id"])
             self.db.update_scan(scan["id"], state=FAILED, error=str(exc) or exc.__class__.__name__, finished_at=time.time())
         finally:
@@ -1051,12 +1166,18 @@ class Worker:
     async def _photos(self) -> None:
         loop = asyncio.get_running_loop()
         while True:
+            pause = 2.0
             try:
                 for photo in self.db.pending_photos() if self.models else []:
                     await self.process_photo(loop, photo)
-            except Exception:
-                log.exception("falha ao analisar fotos")
-            await asyncio.sleep(2)
+            except Exception as exc:
+                if disco.is_full(exc):  # não grava o resultado: tenta de novo com calma
+                    disco.rollback(self.db.db)
+                    log.warning("fotos: disco cheio (%s)", exc)
+                    pause = SPACE_WAIT
+                else:
+                    log.exception("falha ao analisar fotos")
+            await asyncio.sleep(pause)
 
     async def process_photo(self, loop, photo: dict) -> None:
         path = self.db.photo_path(photo["id"])

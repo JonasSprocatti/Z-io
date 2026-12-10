@@ -1177,7 +1177,9 @@ async function renderSettings() {
       kv('Último alerta', s.last_event_at ? new Date(s.last_event_at * 1000).toLocaleString('pt-BR') : '—'),
       kv('Porteiro', s.portaria ? (s.portaria_online ? 'conectado' : `desconectado: ${s.portaria_error ?? 'sem resposta'}`) : (s.portaria_error ?? 'não configurado')),
       ...(s.portaria_online && s.portaria_wifi != null ? [kv('Wi-Fi do porteiro', `${s.portaria_wifi} dBm (${wifiQuality(s.portaria_wifi)})`)] : []),
+      kv('Espaço no cartão', s.disk?.free != null ? `${gb(s.disk.free)} livres de ${gb(s.disk.total)}${s.disk.low ? ' (pouco)' : ''}` : '—'),
       kv('Versão', state.config.version));
+    renderDiskWarn(s.disk);
     $('#gate-test').hidden = !(s.portaria && me?.admin);
   } catch (err) {
     $('#server-info').replaceChildren(kv('Servidor', `erro: ${err.message}`));
@@ -1189,12 +1191,28 @@ async function updateStatus() {
   try {
     const s = await api('/api/status');
     if (s.time) state.clockSkew = s.time - Date.now() / 1000;
-    dot.className = `status ${s.live && s.alerts ? 'ok' : s.live ? 'warn' : 'bad'}`;
-    dot.title = s.live ? (s.alerts ? 'Tudo ok' : `Alertas: ${s.alerts_error}`) : 'Ao vivo parado';
+    const low = Boolean(s.disk?.low);
+    dot.className = `status ${s.live && s.alerts && !low ? 'ok' : s.live ? 'warn' : 'bad'}`;
+    dot.title = !s.live ? 'Ao vivo parado' : low ? 'Pouco espaço no cartão do Pi' : s.alerts ? 'Tudo ok' : `Alertas: ${s.alerts_error}`;
+    renderDiskWarn(s.disk);
   } catch {
     dot.className = 'status bad';
     dot.title = 'Sem conexão com o Pi';
   }
+}
+
+// Cartão do Pi abaixo da folga livre (ZOIO_MIN_FREE_MB): o Zóio já apagou as cópias de
+// gravações que podia; daí em diante não baixa gravação nova e a busca de pessoas espera.
+const DISK_GUIDE = 'https://github.com/JonasSprocatti/Z-io#cartão-do-pi-cheio';
+function renderDiskWarn(disk) {
+  const box = $('#disk-warn');
+  box.hidden = !disk?.low;
+  if (!disk?.low) return;
+  box.replaceChildren(
+    `Cartão do Pi quase cheio: ${gb(disk.free ?? 0)} livres. Assim o Zóio não baixa gravações e a busca de pessoas espera. `,
+    isAdmin() ? 'Apague buscas antigas na aba Pessoas ou ' : '',
+    el('a', { href: DISK_GUIDE, target: '_blank', rel: 'noopener' }, isAdmin() ? 'libere espaço no Pi' : 'Veja como liberar espaço no Pi'),
+    '.');
 }
 
 // ------------------------------------------------------------------ pessoas nas gravações
@@ -1209,7 +1227,7 @@ const inputTime = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.ge
 const dvrToDate = (t) => new Date(t.replace(' ', 'T'));
 const dayMonth = (t) => `${t.slice(8, 10)}/${t.slice(5, 7)}`;
 const shortWhen = (t) => `${dayMonth(t)} ${t.slice(11, 16)}`;
-const gb = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1).replace('.', ',')} GB` : `${Math.round(bytes / 1e6)} MB`);
+const gb = (bytes) => (bytes >= 1e9 ? `${(bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1).replace(/\.0$/, '').replace('.', ',')} GB` : `${Math.round(bytes / 1e6)} MB`);
 function dur(s) {
   s = Math.round(s);
   if (s < 60) return `${s} s`;
@@ -1426,9 +1444,18 @@ function renderScanStatus(scan) {
   // Há quanto tempo não avança (o Pi conta, para não depender do relógio do celular): é assim que se vê se travou.
   const idle = scan.state === 'rodando' ? scan.idle : null;
   const stuck = idle != null && idle >= STUCK_AFTER;
+  // Esperando espaço: no Pi (ou no PC) a análise não baixa mais nada até liberar a folga livre;
+  // com o cartão do Pi cheio e a busca no PC, as pessoas achadas esperam no PC.
+  const space = scan.state === 'rodando' ? d.space : null;
   let warn = null;
   if (scan.state === 'rodando' && !onPc && scan.worker_online === false) {
     warn = 'O serviço de análise do Pi não está rodando, então a busca não anda. Atualize o Zóio no Pi (sudo ./deploy/install.sh) ou veja o que houve com: sudo systemctl status zoio-pessoas';
+  } else if (space?.where === 'pc') {
+    warn = `Esperando espaço no disco do PC: ${gb(space.free ?? 0)} livres, e a análise deixa pelo menos ${gb(space.reserve)} sobrando. Libere espaço no PC e a busca continua sozinha.`;
+  } else if (space) { // (o aviso do alto da tela diz como liberar espaço no Pi)
+    warn = `Esperando espaço no cartão do Pi: ${gb(space.free ?? 0)} livres, e o Zóio deixa pelo menos ${gb(space.reserve)} sobrando. A busca continua sozinha quando liberar espaço.`;
+  } else if (scan.state === 'rodando' && onPc && scan.disk?.low) {
+    warn = 'Com o cartão do Pi quase cheio, as pessoas que o PC achar esperam no PC até liberar espaço no Pi.';
   } else if (stuck && (!onPc || pcOn())) {
     warn = `Sem avançar há ${dur(idle)}. Se chegar a 15 min, ${onPc ? 'o programa do PC' : 'o Zóio'} recomeça a análise sozinho, de onde parou.`;
   }
