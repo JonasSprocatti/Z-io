@@ -29,6 +29,11 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from .store import Store
 
 PENDING, APPROVED, REVOKED = "pending", "approved", "revoked"
+# Papel do aparelho. Vazio: celular ou navegador comum. 'pc': o programa do PC de
+# casa que analisa as gravações (modo PC da busca de pessoas). Ele só alcança os
+# pedidos do modo PC: não vê câmeras nem gravações, não aprova ninguém e não abre
+# o portão, mesmo que alguém marque "administrador" ao aprovar.
+PC_ROLE = "pc"
 MAX_PENDING = 10
 CHALLENGE_TTL = 120
 MAX_CHALLENGES = 1000
@@ -107,8 +112,10 @@ class Devices:
 
     # ---- cadastro ----
 
-    def register(self, jwk: dict, name: str, user: str | None, user_agent: str | None) -> tuple[dict, bool]:
+    def register(self, jwk: dict, name: str, user: str | None, user_agent: str | None, role: str | None = None) -> tuple[dict, bool]:
         """Cadastra a chave (ou devolve o cadastro existente). Retorna (aparelho, é_novo)."""
+        if role not in (None, PC_ROLE):
+            raise DeviceError("papel de aparelho desconhecido")
         raw = public_key_from_jwk(jwk)
         name = " ".join(str(name or "").split())[:60] or "Aparelho sem nome"
         existing = self.store.device_by_key(b64u(raw))
@@ -130,6 +137,7 @@ class Devices:
             "user": user,
             "user_agent": (user_agent or "")[:200],
             "created_at": time.time(),
+            "role": role,
         }
         self.store.add_device(device)
         return self.store.device(device["id"]), True
@@ -151,6 +159,8 @@ class Devices:
             raise DeviceError("aparelho não encontrado")
         if device["status"] == REVOKED:
             raise DeviceError("aparelho revogado; exclua e peça um novo cadastro")
+        if device.get("role") == PC_ROLE:
+            admin, gate = False, False  # o PC da análise nunca administra nem abre o portão
         gate = admin if gate is None else gate
         self.store.update_device(device_id, status=APPROVED, admin=int(admin), gate=int(gate), approved_at=time.time(), approved_by=by)
         return self.store.device(device_id)
@@ -161,6 +171,8 @@ class Devices:
             raise DeviceError("aparelho não encontrado")
         if allow and device["status"] != APPROVED:
             raise DeviceError("só aparelhos aprovados podem abrir o portão")
+        if allow and device.get("role") == PC_ROLE:
+            raise DeviceError("o PC da análise não usa a portaria")
         self.store.update_device(device_id, gate=int(allow))
         return self.store.device(device_id)
 
@@ -265,6 +277,7 @@ def public(device: dict, current_id: str | None = None) -> dict:
         "admin": bool(device["admin"]),
         "gate": bool(device.get("gate")),
         "house": device.get("house"),
+        "role": device.get("role"),
         "user": device.get("user"),
         "user_agent": device.get("user_agent"),
         "created_at": device["created_at"],

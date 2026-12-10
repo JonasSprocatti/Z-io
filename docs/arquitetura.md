@@ -30,6 +30,9 @@ Serviço separado que procura pessoas nas gravações (`analise.py`, `visao.py`)
 
 Para cada câmera, ele lista os arquivos do período, baixa um por vez com fila limitada (`dvrip.download(max_chunks=...)`: o TCP segura o DVR quando a análise fica para trás), lê a hora gravada em cada quadro I (`xmstream.Demuxer.frames`), guarda o vídeo sem recodificar num rolo de pedaços de 30 s e decodifica só os quadros I com o PyAV. Um filtro de movimento barato decide quando rodar o YOLO26n; um acompanhamento simples (sobreposição, distância, tamanho e cor da roupa) junta as detecções em passagens. Rostos: YuNet na cabeça recortada da imagem original, alinhamento pelos 5 pontos e SFace (128 números). Para quem parou, o vídeo da visita sai do rolo por remux do ffmpeg. Modelos com o ONNX Runtime na CPU, 3 threads (`ZOIO_PESSOAS_THREADS`); systemd com `Nice=15`, `CPUWeight=20`, `IOWeight=20` e `MemoryMax=600M`. Detalhes em [pessoas.md](pessoas.md).
 
+### Modo PC (`pc.py`, fora do Pi)
+No Pi 3 a análise leva perto de 1 s por quadro. A mesma análise (`analise.Scan`) também roda no PC de casa, com um adaptador no lugar do SQLite que conversa com o Pi pelo endereço do app (Tailscale): o programa do PC é um aparelho com o papel `pc`, aprovado pelo código como os outros, que só alcança `/api/pessoas/pc/*`. Cada busca tem um lugar (`runner`: `pi` ou `pc`); o PC pega as dele com um contrato (`lease`) que vai em cada pedido, manda o andamento a cada 2 s (a resposta diz se é para parar ou passar a vez) e cada pessoa num multipart conferido pelo Pi. O andamento informado nunca passa à frente das pessoas ainda não enviadas, para quem continuar a busca (o Pi, se o PC sumir) não perder ninguém. O PC baixa direto do DVR, com a senha num arquivo local (`pc.env`).
+
 ### Tailscale serve
 Publica `https://<pi>.<tailnet>.ts.net` → `http://127.0.0.1:8080`, com certificado válido (necessário para PWA, service worker e Web Push) e o cabeçalho `Tailscale-User-Login`, que o Zóio confere quando `ZOIO_ALLOWED_USERS` está definido.
 
@@ -64,7 +67,7 @@ A conversa usa o WebSocket `GET /api/portaria/conversa`: o app manda o desafio a
 - Content-Security-Policy restrita: só scripts do próprio Zóio, sem iframes nem objetos, e conexões só com o próprio endereço.
 - Pedidos com `Origin` de outro site são recusados (CSRF e WebSocket entre origens).
 - Os nomes de arquivo e os horários das gravações são validados. O id do clipe é um hash, e o caminho nunca vem do cliente.
-- A busca de pessoas é só para aparelhos administradores. As fotos enviadas passam por limite de tamanho (8 MB) e conferência do formato (JPEG ou PNG); os caminhos dos arquivos são sempre montados pelo servidor a partir de números.
+- A busca de pessoas é só para aparelhos administradores. O aparelho do PC da análise (papel `pc`) não vira administrador nem ganha portaria, mesmo marcado assim ao aprovar, e só alcança os pedidos do modo PC; os pedidos sobre uma busca exigem o contrato dela, e as pessoas que ele manda são conferidas (câmera da busca, horários, tamanhos, JPEG e MP4 de verdade). As fotos enviadas passam por limite de tamanho (8 MB) e conferência do formato (JPEG ou PNG); os caminhos dos arquivos são sempre montados pelo servidor a partir de números.
 - Os serviços rodam como o usuário `zoio`, com `ProtectSystem=strict`, `ProtectHome` e `NoNewPrivileges`.
 - A senha do DVR fica só em `/etc/zoio/zoio.env` (root:zoio 640) e no `go2rtc.yaml` gerado em `/var/lib/zoio` (600).
 - Limitação conhecida: a URL RTSP da Xiongmai leva a senha em texto puro na rede local (é o próprio formato do DVR). Evite `&` e `#` na senha do DVR.
@@ -74,7 +77,7 @@ A conversa usa o WebSocket `GET /api/portaria/conversa`: o app manda o desafio a
 - go2rtc: repasse puro, perto de 1–3% de CPU por fluxo. Só puxa do DVR o que alguém está assistindo, e o player para quando a câmera sai da tela.
 - zoio: menos de 60 MB de RAM, CPU desprezível em repouso.
 - ffmpeg: só durante o remux de um clipe (segundos, sem recodificar).
-- zoio-pessoas: parado quando não há busca. Durante uma busca, até 3 núcleos com prioridade baixa e algumas centenas de MB de RAM (teto de 600 MB); o detector leva perto de meio segundo por quadro analisado no Pi 3B.
+- zoio-pessoas: parado quando não há busca. Durante uma busca, até 3 núcleos com prioridade baixa e algumas centenas de MB de RAM (teto de 600 MB); o detector leva perto de 1 segundo por quadro analisado no Pi 3B (por isso o modo PC). Com a busca no PC, o Pi só recebe o resultado.
 - Rede: 8 fluxos secundários somam cerca de 1–2 Mbit/s. Um principal fica em torno de 1–2 Mbit/s. Uma busca de pessoas baixa as gravações o mais rápido que o DVR e o Wi-Fi deixam (~1 MB/s).
 
 ## Próximos passos

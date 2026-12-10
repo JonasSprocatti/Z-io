@@ -9,8 +9,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import shutil
 import time
 from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 from . import dvrip
@@ -133,6 +135,9 @@ class Clips:
 
 
 async def remux(src: Path, dst: Path, codec: str, fps: int, aspect: str | None = None) -> None:
+    if shutil.which("ffmpeg") is None:  # PC com Windows, em geral: o PyAV faz o mesmo
+        await asyncio.get_running_loop().run_in_executor(None, remux_av, src, dst, codec, fps, aspect)
+        return
     fmt = "hevc" if codec == "hevc" else "h264"
     tmp = dst.with_suffix(".part.mp4")
     cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-fflags", "+genpts", "-r", str(fps), "-f", fmt, "-i", str(src), "-c", "copy"]
@@ -147,3 +152,44 @@ async def remux(src: Path, dst: Path, codec: str, fps: int, aspect: str | None =
         tmp.unlink(missing_ok=True)
         raise RuntimeError(f"ffmpeg falhou: {err.decode(errors='replace')[-300:]}")
     tmp.replace(dst)
+
+
+def remux_av(src: Path, dst: Path, codec: str, fps: int, aspect: str | None = None) -> None:
+    """O mesmo que o `ffmpeg -c copy` acima, com o PyAV (já instalado para a busca de pessoas).
+
+    O vídeo cru do DVR não tem horário nos quadros: cada um vale 1/fps, como o
+    `-r` faz no ffmpeg (o DVR não usa quadros B, então a ordem já é a de exibir)."""
+    import av  # só a busca de pessoas instala o PyAV
+
+    fmt = "hevc" if codec == "hevc" else "h264"
+    tmp = dst.with_suffix(".part.mp4")
+    tb = Fraction(1, max(int(fps), 1))
+    n = 0
+    try:
+        with av.open(str(src), format=fmt) as inp:
+            ins = inp.streams.video[0]
+            with av.open(str(tmp), "w", format="mp4", options={"movflags": "+faststart"}) as out:
+                outs = out.add_stream_from_template(ins)
+                outs.time_base = tb
+                if fmt == "hevc":
+                    outs.codec_tag = "hvc1"  # exigido pelo Safari/iOS para tocar H.265
+                width, height = ins.codec_context.width, ins.codec_context.height
+                if aspect and width and height:
+                    w, h = (int(x) for x in aspect.split(":"))
+                    sar = Fraction(w * height, h * width)
+                    outs.sample_aspect_ratio = sar
+                    outs.codec_context.sample_aspect_ratio = sar
+                for packet in inp.demux(ins):
+                    if not packet.size:
+                        continue
+                    packet.stream = outs
+                    packet.time_base = tb
+                    packet.pts = packet.dts = n
+                    packet.duration = 1
+                    out.mux(packet)
+                    n += 1
+        if not n:
+            raise RuntimeError("nenhum quadro de vídeo para gravar")
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)

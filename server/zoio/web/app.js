@@ -985,7 +985,7 @@ function shortUA(ua) {
 function deviceItem(d) {
   const [cls, label] = {
     pending: ['wait', 'aguardando'],
-    approved: ['ok', d.admin ? 'administrador' : 'aprovado'],
+    approved: ['ok', d.role === 'pc' ? 'PC da análise' : d.admin ? 'administrador' : 'aprovado'],
     revoked: ['off', 'revogado'],
   }[d.status] ?? ['off', d.status];
   const details = [
@@ -1010,7 +1010,7 @@ function deviceItem(d) {
   const gateOn = portaria().enabled;
   const bells = portaria().bells ?? [];
   const houses = gateOn && d.status === 'approved' && d.gate && bells.length > 1;
-  if (gateOn && d.status === 'approved') {
+  if (gateOn && d.status === 'approved' && d.role !== 'pc') { // o PC da análise nunca usa a portaria
     actions.push(el('button', { class: 'ghost small', onclick: () => setGatePermission(d, !d.gate) }, d.gate ? 'Bloquear portaria' : 'Liberar portaria'));
   }
   if (houses) actions.push(houseSelect(d, bells));
@@ -1199,7 +1199,7 @@ async function updateStatus() {
 
 // ------------------------------------------------------------------ pessoas nas gravações
 
-const ppl = { scan: null, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
+const ppl = { scan: null, pc: null, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
 const isAdmin = () => Boolean(state.config?.device?.admin);
 const RUNNING = new Set(['na fila', 'rodando', 'cancelando']);
 const SCAN_LABEL = { 'na fila': 'Na fila', rodando: 'Analisando', cancelando: 'Parando…', pronta: 'Pronta', cancelada: 'Parada', erro: 'Erro' };
@@ -1248,6 +1248,8 @@ function fillScanForm(params) {
   if (params.get('fim')) $('#ppl-end').value = params.get('fim');
   else if (!$('#ppl-end').value) $('#ppl-end').value = inputTime(now);
   if (params.get('minimo')) $('#ppl-min').value = params.get('minimo');
+  const runner = params.get('onde') ?? store.get('pplRunner', null);
+  if (runner === 'pc' || runner === 'pi') $('#ppl-runner').value = runner;
   updateEstimate();
 }
 
@@ -1255,7 +1257,7 @@ function scanFormValues() {
   const cameras = [...document.querySelectorAll('#ppl-cams input:checked')].map((i) => Number(i.value));
   const begin = $('#ppl-begin').value;
   const end = $('#ppl-end').value;
-  return { cameras, begin, end, min_stay: Number($('#ppl-min').value) };
+  return { cameras, begin, end, min_stay: Number($('#ppl-min').value), runner: $('#ppl-runner').value };
 }
 
 function updateEstimate() {
@@ -1273,6 +1275,7 @@ async function createScan(e) {
   const v = scanFormValues();
   if (!v.cameras.length) { toast('Escolha pelo menos uma câmera.'); return; }
   store.set('pplCams', v.cameras);
+  store.set('pplRunner', v.runner);
   try {
     const scan = await api('/api/pessoas/buscas', { method: 'POST', body: { ...v, begin: v.begin.replace('T', ' '), end: v.end.replace('T', ' ') } });
     location.hash = `#pessoas/busca/${scan.id}`;
@@ -1291,6 +1294,26 @@ function renderWorker(w) {
   box.hidden = !text;
 }
 
+// PC de casa (modo PC): a análise roda num programa no PC, que manda o resultado para cá.
+const PC_GUIDE = 'https://github.com/JonasSprocatti/Z-io/blob/main/docs/pessoas.md#analisar-no-pc-de-casa';
+const pcOn = () => Boolean(ppl.pc?.online);
+const timeOf = (ts) => new Date(ts * 1000).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
+
+function renderPcState() {
+  const pc = ppl.pc ?? {};
+  const out = $('#ppl-pc-state');
+  const guide = el('a', { href: PC_GUIDE, target: '_blank', rel: 'noopener' }, 'como instalar no PC');
+  if ($('#ppl-runner').value !== 'pc') {
+    out.replaceChildren('O Pi 3 analisa perto de 1 hora de gravação por hora. Para muitas horas, use o PC de casa.');
+  } else if (pc.online) {
+    out.replaceChildren(`PC de casa conectado (${[pc.system, pc.threads ? `${pc.threads} núcleos` : null].filter(Boolean).join(', ')})${pc.faces === false ? ', sem o modelo de rostos' : ''}.`);
+  } else if (pc.at) {
+    out.replaceChildren(`O PC de casa está desligado (visto às ${timeOf(pc.at)}). A busca espera na fila até você abrir o Zóio no PC.`);
+  } else {
+    out.replaceChildren('O PC de casa ainda não foi ligado ao Zóio: veja ', guide, '. Até lá, a busca espera na fila.');
+  }
+}
+
 async function loadPeopleHome() {
   let data;
   try {
@@ -1299,6 +1322,11 @@ async function loadPeopleHome() {
     $('#ppl-scans').replaceChildren(el('li', { class: 'empty' }, `Erro: ${err.message}`));
     return;
   }
+  ppl.pc = data.pc;
+  if (!store.get('pplRunner', null) && !new URLSearchParams(location.hash.split('?')[1] ?? '').get('onde')) {
+    $('#ppl-runner').value = data.pc?.at ? 'pc' : 'pi'; // primeira vez: o PC, se ele já se apresentou
+  }
+  renderPcState();
   renderWorker(data.worker);
   ppl.people = data.procuradas;
   $('#ppl-scans').replaceChildren(...(data.buscas.length ? [el('li', { class: 'list-title' }, 'Buscas'), ...data.buscas.map(scanItem)] : []));
@@ -1315,11 +1343,12 @@ function scanItem(b) {
   const tone = { pronta: b.stayed ? 'warn' : 'ok', erro: 'bad', cancelada: 'muted' }[b.state] ?? 'info';
   const bar = running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null;
   const eta = b.state === 'rodando' ? (b.detail?.eta ? ` · faltam ~${b.detail.eta_text}` : ' · calculando quanto falta…') : '';
+  const where = running ? (b.runner === 'pc' ? ` · no PC${pcOn() ? '' : ' (desligado)'}` : ' · no Pi') : '';
   return el('li', { class: 'clickable', onclick: () => { location.hash = `#pessoas/busca/${b.id}`; } },
     evIcon('person-search', tone),
     el('div', { class: 'main' },
       el('div', {}, `${SCAN_LABEL[b.state] ?? b.state}${b.state === 'rodando' ? ` ${pct}%` : ''}`, found ? el('span', { class: 'muted' }, ` · ${found}`) : null),
-      el('div', { class: 'sub' }, `${b.cameras.map(camName).join(', ')} · ${period(b.begin, b.end)}${eta}`),
+      el('div', { class: 'sub' }, `${b.cameras.map(camName).join(', ')} · ${period(b.begin, b.end)}${where}${eta}`),
       bar));
 }
 
@@ -1350,6 +1379,7 @@ async function openScan(id, refresh = false) {
   if (currentView !== 'people' || $('#ppl-scan').hidden) return;
   const changed = !refresh || scan.total !== ppl.total || scan.state !== ppl.scan?.state;
   ppl.scan = scan;
+  ppl.pc = scan.pc ?? ppl.pc;
   ppl.total = scan.total;
   $('#ppl-scan-title').textContent = period(scan.begin, scan.end);
   const action = $('#ppl-scan-action');
@@ -1372,9 +1402,13 @@ function renderScanStatus(scan) {
   const d = scan.detail ?? {};
   const running = RUNNING.has(scan.state);
   const pct = Math.round((scan.progress || 0) * 100);
+  const onPc = scan.runner === 'pc';
+  const queued = onPc
+    ? (pcOn() ? 'Na fila do PC de casa. Começa em instantes.' : 'Na fila do PC de casa, que está desligado: começa quando você abrir o Zóio no PC.')
+    : 'Na fila do Pi. Começa quando a busca anterior terminar.';
   const head = {
-    'na fila': 'Na fila. Começa quando a busca anterior terminar.',
-    rodando: `Analisando: ${pct}%${d.eta ? `, faltam ~${d.eta_text}` : ', calculando quanto falta…'}`,
+    'na fila': queued,
+    rodando: `Analisando no ${onPc ? 'PC' : 'Pi'}: ${pct}%${d.eta ? `, faltam ~${d.eta_text}` : ', calculando quanto falta…'}${onPc && !pcOn() ? ' (o PC parou de responder)' : ''}`,
     cancelando: 'Parando…',
     pronta: scan.total ? `Pronta: ${scan.stayed} pessoa${scan.stayed === 1 ? '' : 's'} parou${scan.stayed === 1 ? '' : 'ram'} na frente das câmeras, ${scan.total} apareceram no total.` : 'Pronta: ninguém apareceu nas câmeras nesse período.',
     cancelada: `Parada antes do fim (${pct}%). O que foi achado até ali está abaixo.`,
@@ -1387,13 +1421,35 @@ function renderScanStatus(scan) {
     if (c.bytes) parts.push(`baixado ${gb(c.received)} de ${gb(c.bytes)}`);
     return el('li', {}, el('span', {}, camName(Number(cam))), el('span', {}, parts.join(' · ') + (c.errors?.length ? ` · ${c.errors.join('; ')}` : '')));
   });
-  const tech = [d.speed_mbs ? `download ${String(d.speed_mbs).replace('.', ',')} MB/s` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
+  // Ritmo em horas de gravação: "MB/s" engana quando quem segura é a análise, não a rede.
+  const tech = [d.pace ? `1 h de gravação a cada ${dur(3600 / d.pace)}` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
+  const other = onPc ? 'pi' : 'pc';
+  const move = ['na fila', 'rodando'].includes(scan.state)
+    ? el('div', { class: 'ppl-where' },
+      el('button', { class: 'ghost small', type: 'button', onclick: () => moveScan(scan, other) }, other === 'pc' ? 'Passar para o PC de casa' : 'Passar para o Pi'),
+      other === 'pc' && !pcOn() ? el('span', { class: 'muted small-print' }, 'O PC está desligado agora.') : null)
+    : null;
   $('#ppl-scan-status').replaceChildren(...[
     el('div', { class: running ? '' : 'muted' }, head),
     running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null,
     rows.length ? el('ul', { class: 'kv ppl-cams' }, ...rows) : null,
     tech && running ? el('div', { class: 'sub muted small-print' }, tech) : null,
+    move,
   ].filter(Boolean));
+}
+
+async function moveScan(scan, runner) {
+  const toPc = runner === 'pc';
+  const question = scan.state === 'rodando'
+    ? `Passar esta busca para o ${toPc ? 'PC de casa' : 'Pi'}? ${toPc ? 'O Pi' : 'O PC'} para onde está e ${toPc ? 'o PC' : 'o Pi'} continua dali, sem perder o que já achou.`
+    : `Analisar esta busca no ${toPc ? 'PC de casa' : 'Pi'}?`;
+  if (!confirm(toPc && !pcOn() ? `${question} O PC está desligado agora: a busca espera por ele.` : question)) return;
+  try {
+    await api(`/api/pessoas/buscas/${scan.id}/onde`, { method: 'POST', body: { runner } });
+  } catch (err) {
+    toast(err.message);
+  }
+  openScan(scan.id, true);
 }
 
 async function loadTimeline(scan) {
@@ -1709,6 +1765,7 @@ function setupPeople() {
     };
   }
   $('#ppl-filter-cam').onchange = () => loadPassages(true);
+  $('#ppl-runner').onchange = renderPcState;
   $('#ppl-order').onchange = () => loadPassages(true);
   $('#ppl-more').onclick = () => loadPassages(false);
   $('#ppl-photo-input').onchange = addPhotos;

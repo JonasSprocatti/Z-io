@@ -476,7 +476,9 @@ body:not(.live) .gate-btn { margin-left: auto; }
 .small-print { font-size: 13px; margin: 4px 0 12px; }
 .ppl-times { gap: 12px; }
 .ppl-times .field { flex: 1 1 200px; margin-bottom: 12px; }
-.ppl-times input, #ppl-min { display: block; width: 100%; margin-top: 6px; background: var(--bg); }
+.ppl-times input, #ppl-min, #ppl-runner { display: block; width: 100%; margin-top: 6px; background: var(--bg); }
+#ppl-pc-state { margin-top: -8px; }
+.ppl-where { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
 #ppl-form .chips { margin-top: 0; }
 #ppl-person-form input { flex: 1; min-width: 0; background: var(--bg); }
 #ppl-people { margin-top: 12px; }

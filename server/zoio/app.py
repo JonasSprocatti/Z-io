@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import re
+import secrets
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -18,10 +21,13 @@ from . import __version__
 from .alarms import AlarmListener, EventBus
 from .clips import Clips
 from .config import Config
-from .devices import APPROVED, PENDING, REVOKED, DeviceError, Devices, normalize_code, portaria_message
+from .devices import APPROVED, PC_ROLE, PENDING, REVOKED, DeviceError, Devices, normalize_code, portaria_message
 from .devices import public as public_device
 from .esphome import EspHomeError
-from .pessoas import IMAGE_KINDS, Pessoas, PessoasError
+from .pessoas import (
+    CANCELLED, CANCELLING, DONE, DVR_TIME as PESSOAS_TIME, FAILED as SCAN_FAILED, IMAGE_KINDS, LEASE_HEADER, MAX_WINDOW_HOURS,
+    QUEUED, RUNNERS, RUNNING, Pessoas, PessoasError,
+)
 from .porteiro import FAILED, GATE_ID, GateBusy, GateError, Porteiro
 from .push import Notifier
 from .store import PORTARIA_KINDS, Store
@@ -56,6 +62,7 @@ LIVE_PATHS = {
 LIVE_HLS = re.compile(r"^hls/[\w.-]+$")
 
 TALK_PATH = "/api/portaria/conversa"
+PC_API = "/api/pessoas/pc/"
 TALK_QUEUE = 25  # pedaços de áudio da placa esperando o app (~0,5 s); passou disso, sai o mais velho
 WEBSOCKETS = {"/live/ws", TALK_PATH}
 
@@ -85,6 +92,11 @@ def is_public(request: web.Request) -> bool:
     if path.startswith("/live/hls/") and HLS_ID.match(request.query.get("id", "")):
         return True
     return False
+
+
+def pc_allowed(request: web.Request) -> bool:
+    """O aparelho do PC da análise só alcança o modo PC (e entrar e sair)."""
+    return request.path.startswith(PC_API) or request.path == "/api/devices/logout" or is_public(request)
 
 
 SAFE_HOST = re.compile(r"^[A-Za-z0-9.\-]+(:\d+)?$")
@@ -130,6 +142,8 @@ async def security(request: web.Request, handler):
                 text=json.dumps({"error": "aparelho_nao_autorizado"}),
                 content_type="application/json",
             )
+        if session is not None and session.device.get("role") == PC_ROLE and not pc_allowed(request):
+            raise web.HTTPForbidden(text="O PC da análise só usa os pedidos do modo PC.")
     resp = await handler(request)
     if request.path.startswith("/web/"):
         resp.headers.setdefault("Cache-Control", "no-cache")  # confere com o Pi antes de usar a cópia guardada
@@ -432,6 +446,7 @@ async def api_device_me(request: web.Request) -> web.Response:
             "required": request.app[CFG].device_approval,
             "device": public_device(device, device["id"]) if device else None,
             "has_admin": request.app[DEVICES].admin_count() > 0 if request.app[CFG].device_approval else None,
+            "pc_mode": True,  # o programa do PC confere isto antes de se cadastrar (veja pc.py)
         }
     )
 
@@ -440,7 +455,8 @@ async def api_device_register(request: web.Request) -> web.Response:
     devices = _devices(request)
     body = await json_body(request)
     try:
-        device, created = devices.register(body.get("public_key"), str(body.get("name", "")), current_user(request), request.headers.get("User-Agent"))
+        role = PC_ROLE if body.get("role") == PC_ROLE else None  # o programa do PC se apresenta assim
+        device, created = devices.register(body.get("public_key"), str(body.get("name", "")), current_user(request), request.headers.get("User-Agent"), role)
     except DeviceError as exc:
         raise web.HTTPBadRequest(text=str(exc))
     if device["status"] == REVOKED:
@@ -612,9 +628,13 @@ def _pessoas_error(exc: PessoasError) -> web.HTTPException:
     return web.HTTPNotFound(text=text) if "não encontrad" in text else web.HTTPBadRequest(text=text)
 
 
+PC_PUBLIC = ("online", "name", "version", "threads", "cpus", "faces", "system", "scan", "at")
+
+
 async def api_pessoas(request: web.Request) -> web.Response:
     db = _pessoas(request)
-    return web.json_response({"worker": db.worker_status(), "buscas": db.scans(), "procuradas": db.people()})
+    db.release_stale()
+    return web.json_response({"worker": db.worker_status(), "pc": _pc_public(db), "buscas": db.scans(), "procuradas": db.people()})
 
 
 async def api_pessoas_scan_create(request: web.Request) -> web.Response:
@@ -629,18 +649,38 @@ async def api_pessoas_scan_create(request: web.Request) -> web.Response:
     min_stay = body.get("min_stay", 15)
     if isinstance(min_stay, bool) or not isinstance(min_stay, int):
         raise web.HTTPBadRequest(text="tempo mínimo inválido")
+    runner = body.get("runner", "pi")
+    if runner not in RUNNERS:
+        raise web.HTTPBadRequest(text="escolha onde processar: pi ou pc")
     try:
-        scan = db.create_scan(cameras, body.get("begin"), body.get("end"), min_stay, by=me["name"] if me else None)
+        scan = db.create_scan(cameras, body.get("begin"), body.get("end"), min_stay, by=me["name"] if me else None, runner=runner)
     except PessoasError as exc:
         raise _pessoas_error(exc)
     return web.json_response(scan)
 
 
+async def api_pessoas_scan_move(request: web.Request) -> web.Response:
+    """Passa a busca para o PC ou para o Pi (`{"runner": "pc"}`). Rodando, continua de onde parou."""
+    db = _pessoas(request)
+    body = await json_body(request)
+    try:
+        return web.json_response(db.move_scan(_path_id(request), str(body.get("runner") or "")))
+    except PessoasError as exc:
+        raise _pessoas_error(exc)
+
+
+def _pc_public(db: Pessoas) -> dict:
+    pc = db.pc_status()
+    return {k: pc.get(k) for k in PC_PUBLIC}
+
+
 async def api_pessoas_scan(request: web.Request) -> web.Response:
-    scan = _pessoas(request).scan(_path_id(request))
+    db = _pessoas(request)
+    db.release_stale()
+    scan = db.scan(_path_id(request))
     if scan is None:
         raise web.HTTPNotFound(text="busca não encontrada")
-    return web.json_response(scan)
+    return web.json_response({**scan, "pc": _pc_public(db)})
 
 
 async def api_pessoas_scan_timeline(request: web.Request) -> web.Response:
@@ -809,6 +849,258 @@ async def api_pessoas_matches(request: web.Request) -> web.Response:
     if db.person(person_id) is None:
         raise web.HTTPNotFound(text="pessoa não encontrada")
     return web.json_response(db.matches(person_id))
+
+
+# ---------------------------------------------------------------- modo PC
+# O programa do PC de casa (pc.py) faz a análise pesada no lugar do Pi. Ele entra
+# como um aparelho com o papel "pc" e só alcança estes pedidos (veja pc_allowed).
+# Cada pedido sobre uma busca leva o "contrato" (lease) recebido ao pegá-la: se a
+# busca foi tirada do PC (passada para o Pi, ou parada com o PC desligado), um PC
+# atrasado recebe 409 e para, sem misturar resultados.
+
+PC_DATA_MAX = 64 * 1024
+PC_IMAGE_MAX = 4 * 1024 * 1024
+PC_VIDEO_MAX = 300 * 1024 * 1024
+PC_STATUS_FIELDS = {"version": str, "threads": int, "cpus": int, "faces": bool, "system": str}
+
+
+def _pc_device(request: web.Request) -> dict:
+    if not request.app[CFG].device_approval:
+        raise web.HTTPNotFound(text="aprovação de aparelhos desligada")
+    device = current_device(request)
+    if device is None or device.get("role") != PC_ROLE:
+        raise web.HTTPForbidden(text="só o PC da análise usa este pedido")
+    return device
+
+
+def _pc_scan(request: web.Request) -> tuple[Pessoas, dict, int]:
+    """Aparelho do PC, a busca e o contrato conferido."""
+    device = _pc_device(request)
+    db = request.app[PESSOAS]
+    scan_id = _path_id(request)
+    lease = request.headers.get(LEASE_HEADER, "")
+    current = db.scan_lease(scan_id)
+    if not lease or not current or not secrets.compare_digest(lease, current):
+        raise web.HTTPConflict(text=json.dumps({"error": "busca_tirada_do_pc"}), content_type="application/json")
+    return db, device, scan_id
+
+
+def _pc_info(body: dict) -> dict:
+    out = {}
+    for key, kind in PC_STATUS_FIELDS.items():
+        value = body.get(key)
+        if isinstance(value, kind) and (kind is bool or not isinstance(value, bool)):
+            out[key] = value[:40] if isinstance(value, str) else value
+    return out
+
+
+async def api_pc_take(request: web.Request) -> web.Response:
+    """O PC pede trabalho (e avisa que está ligado). Sem busca para ele: `{"scan": null}`."""
+    device = _pc_device(request)
+    db = request.app[PESSOAS]
+    body = await json_body(request)
+    if db.pc_busy_elsewhere(device["id"]):
+        return web.json_response({"scan": None, "busy": True})
+    db.set_pc_status(device=device["id"], name=device["name"], scan=None, **_pc_info(body))
+    got = db.pc_take()
+    if got is None:
+        return web.json_response({"scan": None})
+    scan, lease = got
+    db.set_pc_status(scan=scan["id"])
+    log.info("busca %d com o PC (%s)", scan["id"], device["name"])
+    return web.json_response({"scan": scan, "lease": lease, "aspect": request.app[CFG].video_aspect})
+
+
+def _number(value, low: float, high: float) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        return None
+    return float(value)
+
+
+async def api_pc_progress(request: web.Request) -> web.Response:
+    """Andamento da busca no PC (a cada ~2 s). A resposta diz se é para parar ou passar a vez."""
+    db, device, scan_id = _pc_scan(request)
+    body = await json_body(request)
+    state, runner = db.scan_control(scan_id)
+    if state in (RUNNING, CANCELLING):
+        fields: dict = {}
+        progress = _number(body.get("progress"), 0, 1)
+        if progress is not None:
+            fields["progress"] = round(progress, 4)
+        if isinstance(body.get("detail"), dict):
+            fields["detail"] = body["detail"]
+        if fields:
+            db.update_scan(scan_id, **fields)
+    db.set_pc_status(device=device["id"], name=device["name"], scan=scan_id)
+    return web.json_response({"state": state, "runner": runner})
+
+
+def _b64(value, sizes: tuple[int, int], what: str) -> bytes:
+    try:
+        raw = base64.b64decode(str(value), validate=True)
+    except (binascii.Error, ValueError):
+        raise web.HTTPBadRequest(text=f"passagem inválida: {what}")
+    if not sizes[0] <= len(raw) <= sizes[1] or len(raw) % 4:
+        raise web.HTTPBadRequest(text=f"passagem inválida: {what}")
+    return raw
+
+
+def _pc_passage(data, scan: dict) -> tuple[int, dict, list[tuple[float, bytes]]]:
+    """Confere a passagem que veio do PC e monta as colunas do banco."""
+
+    def bad(what: str):
+        raise web.HTTPBadRequest(text=f"passagem inválida: {what}")
+
+    if not isinstance(data, dict):
+        bad("formato")
+    camera = data.get("camera")
+    if isinstance(camera, bool) or not isinstance(camera, int) or camera not in scan["cameras"]:
+        bad("câmera")
+    times = {}
+    for key in ("begin", "end"):
+        try:
+            times[key] = datetime.strptime(str(data.get(key)), PESSOAS_TIME)
+        except ValueError:
+            bad(key)
+    if times["end"] < times["begin"]:
+        bad("horário")
+    fields: dict = {"begin": times["begin"].strftime(PESSOAS_TIME), "end": times["end"].strftime(PESSOAS_TIME)}
+    for key, low, high in (("seconds", 0, MAX_WINDOW_HOURS * 3600), ("score", 0, 1)):
+        value = _number(data.get(key), low, high)
+        if value is None:
+            bad(key)
+        fields[key] = value
+    for key, low, high in (("sightings", 1, 10**6), ("clip", 0, 2)):
+        value = data.get(key, 0)
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            bad(key)
+        fields[key] = value
+    for key in ("stayed", "still", "night"):
+        fields[key] = int(bool(data.get(key)))
+    box = data.get("box")
+    if box is not None:
+        if not isinstance(box, list) or len(box) != 4 or any(_number(v, -1e5, 1e5) is None for v in box):
+            bad("caixa")
+        box = json.dumps([round(float(v), 1) for v in box])
+    fields["box"] = box
+    fields["appearance"] = _b64(data["appearance"], (4, 4096), "roupa") if data.get("appearance") else None
+    info = data.get("file")
+    if info is not None:
+        if not isinstance(info, dict):
+            bad("arquivo")
+        info = json.dumps({k: str(info.get(k))[:200] if info.get(k) is not None else None for k in ("FileName", "BeginTime", "EndTime", "FileLength")})
+    fields["file"] = info
+    faces = data.get("faces") or []
+    if not isinstance(faces, list) or len(faces) > 5:
+        bad("rostos")
+    out = []
+    for f in faces:
+        if not isinstance(f, dict):
+            bad("rosto")
+        quality = _number(f.get("quality"), 0, 100)
+        if quality is None:
+            bad("rosto")
+        out.append((round(quality, 3), _b64(f.get("embedding"), (512, 512), "rosto")))
+    fields["faces"] = len(out)
+    return camera, fields, out
+
+
+async def _read_part(part, limit: int) -> bytes:
+    data = bytearray()
+    while True:
+        chunk = await part.read_chunk(64 * 1024)
+        if not chunk:
+            return bytes(data)
+        data += chunk
+        if len(data) > limit:
+            raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=len(data))
+
+
+async def _save_part(part, path: Path, kind: str) -> None:
+    """Grava um arquivo da passagem aos poucos (o vídeo pode ter alguns MB) e confere o tipo."""
+    limit = PC_VIDEO_MAX if kind == "video" else PC_IMAGE_MAX
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    size, head = 0, b""
+    try:
+        with tmp.open("wb") as fh:
+            while True:
+                chunk = await part.read_chunk(256 * 1024)
+                if not chunk:
+                    break
+                if len(head) < 12:
+                    head = (head + chunk)[:12]
+                size += len(chunk)
+                if size > limit:
+                    raise web.HTTPRequestEntityTooLarge(max_size=limit, actual_size=size)
+                fh.write(chunk)
+        ok = head[4:8] == b"ftyp" if kind == "video" else head.startswith(b"\xff\xd8\xff")
+        if not ok:
+            raise web.HTTPBadRequest(text=f"arquivo inválido: {kind}")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def api_pc_passage(request: web.Request) -> web.Response:
+    """Uma pessoa achada pelo PC: os dados (JSON) e depois as fotos e o vídeo, num multipart."""
+    db, _, scan_id = _pc_scan(request)
+    scan = db.scan(scan_id)
+    if scan is None or scan["state"] not in (RUNNING, CANCELLING):
+        raise web.HTTPConflict(text=json.dumps({"error": "busca_parada"}), content_type="application/json")
+    try:
+        reader = await request.multipart()
+    except (AssertionError, ValueError):
+        raise web.HTTPBadRequest(text="envie multipart/form-data")
+    part = await reader.next()
+    if part is None or part.name != "dados":
+        raise web.HTTPBadRequest(text="faltam os dados da passagem")
+    try:
+        data = json.loads(await _read_part(part, PC_DATA_MAX))
+    except ValueError:
+        raise web.HTTPBadRequest(text="dados da passagem: JSON inválido")
+    camera, fields, faces = _pc_passage(data, scan)
+    existing = db.find_passage(scan_id, camera, fields["begin"], fields["end"], fields["sightings"])
+    if existing is not None:  # o PC mandou de novo (a resposta anterior se perdeu)
+        return web.json_response({"id": existing, "repetida": True})
+    passage_id = db.store_passage(scan_id, camera, fields, faces)
+    try:
+        seen: set[str] = set()
+        while True:
+            part = await reader.next()
+            if part is None:
+                break
+            kind = part.name
+            if kind not in (*IMAGE_KINDS, "video") or kind in seen:
+                raise web.HTTPBadRequest(text=f"arquivo inesperado: {kind}")
+            seen.add(kind)
+            await _save_part(part, db.passage_path(passage_id, kind, scan_id), kind)
+        if fields["clip"] and "video" not in seen:
+            db.update_passage(passage_id, clip=0)
+    except BaseException:
+        db.delete_passage(passage_id)
+        raise
+    return web.json_response({"id": passage_id})
+
+
+async def api_pc_finish(request: web.Request) -> web.Response:
+    """Fim da busca no PC: pronta, com erro, parada, ou devolvida para a fila (passou a vez)."""
+    db, device, scan_id = _pc_scan(request)
+    body = await json_body(request)
+    state = body.get("state")
+    if state not in (DONE, SCAN_FAILED, CANCELLED, QUEUED):
+        raise web.HTTPBadRequest(text="estado inválido")
+    if db.scan_state(scan_id) == CANCELLING and state != DONE:
+        state = CANCELLED  # mandaram parar: não volta para a fila
+    error = str(body["error"])[:500] if body.get("error") else None
+    detail = body.get("detail") if isinstance(body.get("detail"), dict) else None
+    db.finish_scan(scan_id, state, error, detail)
+    db.set_pc_status(device=device["id"], name=device["name"], scan=None)
+    removed = db.prune_videos(request.app[CFG].pessoas_max_mb * 1024 * 1024)
+    if removed:
+        log.info("apaguei %d vídeos antigos de buscas para caber no limite", removed)
+    log.info("busca %d: o PC terminou (%s)", scan_id, state)
+    return web.json_response({"state": state})
 
 
 # ---------------------------------------------------------------- portaria
@@ -1112,6 +1404,11 @@ def create_app(cfg: Config, enable_push: bool = True) -> web.Application:
     r.add_get("/api/pessoas/buscas/{id}/linha", api_pessoas_scan_timeline)
     r.add_post("/api/pessoas/buscas/{id}/parar", api_pessoas_scan_stop)
     r.add_post("/api/pessoas/buscas/{id}/apagar", api_pessoas_scan_delete)
+    r.add_post("/api/pessoas/buscas/{id}/onde", api_pessoas_scan_move)
+    r.add_post(PC_API + "pegar", api_pc_take)
+    r.add_post(PC_API + "buscas/{id}/andamento", api_pc_progress)
+    r.add_post(PC_API + "buscas/{id}/passagens", api_pc_passage)
+    r.add_post(PC_API + "buscas/{id}/fim", api_pc_finish)
     r.add_get("/api/pessoas/buscas/{id}/passagens", api_pessoas_passages)
     r.add_get("/api/pessoas/passagens/{id}", api_pessoas_passage)
     r.add_get("/api/pessoas/passagens/{id}/video.mp4", api_pessoas_passage_video)
