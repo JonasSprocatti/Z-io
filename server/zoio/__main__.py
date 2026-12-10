@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 import aiohttp
 from aiohttp import web
 
-from . import clips, config, devices, dvrip, esphome, go2rtc
+from . import clips, config, devices, disco, dvrip, esphome, go2rtc
 from .alarms import EventBus
 from .app import create_app
 from .esphome import EspHomeError
@@ -284,6 +284,10 @@ def manage_pessoas(cfg: config.Config, args) -> int:
             if pc.get("at"):
                 seen = datetime.fromtimestamp(pc["at"]).strftime("%d/%m %H:%M")
                 print(f"PC de casa: {'conectado' if pc['online'] else 'desligado'} ({pc.get('name') or 'PC'}, visto {seen})")
+            disk = disco.status(cfg.data_dir, cfg.min_free)
+            if disk["free"] is not None:
+                low = " POUCO ESPAÇO: libere espaço no Pi (README, 'Cartão do Pi cheio')." if disk["low"] else ""
+                print(f"Cartão do Pi: {disco.size_text(disk['free'])} livres de {disco.size_text(disk['total'])} (o Zóio guarda {disco.size_text(disk['reserve'])} de folga).{low}")
             scans = [db.scan(args.busca)] if args.busca else db.scans(10)
             for scan in scans:
                 if scan is None:
@@ -296,6 +300,9 @@ def manage_pessoas(cfg: config.Config, args) -> int:
                 idle = scan.get("idle")
                 if idle is not None:  # há quanto tempo não avança: para saber se travou
                     eta += f", PARADA há {idle // 60} min" if idle >= STUCK_AFTER else f", atualizada há {idle} s"
+                space = d.get("space") if scan["state"] == RUNNING else None
+                if space:
+                    eta += f", ESPERANDO ESPAÇO {'no PC' if space.get('where') == 'pc' else 'no cartão'}"
                 print(f"#{scan['id']} {scan['state']}{where}{pct}{eta} · câmeras {','.join(map(str, scan['cameras']))} · {scan['begin'][:16]} a {scan['end'][:16]} · {scan['stayed']} ficaram, {scan['total']} passagens")
                 for cam, c in (d.get("cameras") or {}).items():
                     extra = f", até {c['until'][11:16]}" if c.get("until") else ""

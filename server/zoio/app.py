@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 import aiohttp
 from aiohttp import web
 
-from . import __version__
+from . import __version__, disco
 from .alarms import AlarmListener, EventBus
 from .clips import Clips
 from .config import Config
@@ -121,6 +121,23 @@ def content_security_policy(request: web.Request) -> str:
             "frame-ancestors 'none'",
         ]
     )
+
+
+DISK_FULL_TEXT = "O cartão do Pi está cheio: libere espaço no Pi e tente de novo (veja Ajustes › Servidor)."
+
+
+@web.middleware
+async def disk_full(request: web.Request, handler):
+    """Cartão cheio: o banco e os arquivos não gravam. Responde 507 com um recado claro
+    (o app mostra; o PC da análise espera), em vez de um erro 500 sem explicação."""
+    try:
+        return await handler(request)
+    except Exception as exc:
+        if not disco.is_full(exc):
+            raise
+        disco.rollback(request.app[STORE].db)
+        log.error("cartão cheio ao atender %s: %s", request.path, exc)
+        raise web.HTTPInsufficientStorage(text=DISK_FULL_TEXT)
 
 
 @web.middleware
@@ -251,6 +268,7 @@ async def api_status(request: web.Request) -> web.Response:
             "portaria_online": request.app[PORTEIRO].online,
             "portaria_error": request.app[PORTEIRO].last_error,
             "portaria_wifi": request.app[PORTEIRO].wifi_dbm,
+            "disk": disco.status(request.app[CFG].data_dir, request.app[CFG].min_free),
             "time": time.time(),
         }
     )
@@ -681,7 +699,9 @@ async def api_pessoas_scan(request: web.Request) -> web.Response:
     if scan is None:
         raise web.HTTPNotFound(text="busca não encontrada")
     # worker_online: com o serviço do Pi fora do ar, a busca do Pi não anda (o app avisa na própria busca)
-    return web.json_response({**scan, "pc": _pc_public(db), "worker_online": db.worker_status()["online"]})
+    # disk: com o cartão do Pi cheio, a busca espera (no Pi) ou as pessoas achadas esperam no PC
+    cfg = request.app[CFG]
+    return web.json_response({**scan, "pc": _pc_public(db), "worker_online": db.worker_status()["online"], "disk": disco.status(cfg.data_dir, cfg.min_free)})
 
 
 async def api_pessoas_scan_timeline(request: web.Request) -> web.Response:
@@ -1049,6 +1069,10 @@ async def api_pc_passage(request: web.Request) -> web.Response:
     scan = db.scan(scan_id)
     if scan is None or scan["state"] not in (RUNNING, CANCELLING):
         raise web.HTTPConflict(text=json.dumps({"error": "busca_parada"}), content_type="application/json")
+    # Sem a folga livre no cartão (nem apagando cópias de gravações): a pessoa espera no PC.
+    cfg = request.app[CFG]
+    if disco.make_room(cfg.data_dir, cfg.min_free + (request.content_length or 0)):
+        raise web.HTTPInsufficientStorage(text=json.dumps({"error": "sem_espaco"}), content_type="application/json")
     try:
         reader = await request.multipart()
     except (AssertionError, ValueError):
@@ -1330,11 +1354,18 @@ async def _lifecycle(app: web.Application):
         tasks.append(asyncio.create_task(app[PORTEIRO].run(app[HTTP])))
 
     async def housekeeping():
+        last = None
         while True:
-            app[STORE].prune_events()
-            app[STORE].prune_sessions()
-            app[PORTEIRO].prune()
-            await asyncio.sleep(6 * 3600)
+            try:
+                app[CLIPS].prune()  # a cada 10 min: cache no limite e a folga livre no cartão
+                if last is None or time.monotonic() - last >= 6 * 3600:
+                    last = time.monotonic()
+                    app[STORE].prune_events()
+                    app[STORE].prune_sessions()
+                    app[PORTEIRO].prune()
+            except Exception as exc:
+                log.warning("limpeza periódica falhou: %s", exc)
+            await asyncio.sleep(600)
 
     tasks.append(asyncio.create_task(housekeeping()))
     yield
@@ -1349,7 +1380,7 @@ async def _lifecycle(app: web.Application):
 
 def create_app(cfg: Config, enable_push: bool = True) -> web.Application:
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
-    app = web.Application(middlewares=[security], client_max_size=64 * 1024)
+    app = web.Application(middlewares=[disk_full, security], client_max_size=64 * 1024)
     app[CFG] = cfg
     app[STORE] = store = Store(cfg.data_dir / "zoio.db")
     apply_camera_settings(cfg, store)

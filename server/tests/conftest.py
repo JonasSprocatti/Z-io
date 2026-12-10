@@ -13,6 +13,7 @@ from zoio.config import Camera, Config  # noqa: E402
 @pytest.fixture
 def make_cfg(tmp_path):
     def make(port: int = 1, **kw) -> Config:
+        kw.setdefault("min_free_mb", 0)  # os testes não dependem do espaço livre desta máquina
         return Config(
             dvr_host="127.0.0.1",
             dvr_user="admin",

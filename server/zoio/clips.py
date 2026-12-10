@@ -2,6 +2,8 @@
 
 Downloads são lentos (a rede do DVR entrega perto de 1 MB/s), então cada
 pedido vira uma tarefa com progresso, e o resultado fica num cache em disco.
+O cache tem limite (ZOIO_CACHE_MAX_MB) e é o primeiro a sair quando falta espaço
+no cartão (disco.py): cópias antigas são apagadas para manter a folga livre.
 """
 
 from __future__ import annotations
@@ -15,11 +17,18 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from pathlib import Path
 
-from . import dvrip
+from . import disco, dvrip
 from .config import Config
 from .xmstream import Demuxer
 
 log = logging.getLogger(__name__)
+
+CLIP_GUESS = 256 * 1024 * 1024  # tamanho suposto de uma gravação quando o DVR não diz
+SPACE_EVERY = 5.0  # baixando: confere o espaço livre a cada tantos segundos
+
+
+class NoRoom(Exception):
+    """Sem a folga livre no cartão: a gravação não é baixada (o cartão encheria)."""
 
 
 def file_size_bytes(entry: dict) -> int | None:
@@ -54,6 +63,10 @@ class Clips:
         self.cfg = cfg
         self.dir = cfg.data_dir / "clips"
         self.dir.mkdir(parents=True, exist_ok=True)
+        # Restos de um download que não terminou (o Pi desligou no meio): só ocupam espaço.
+        for pattern in ("*.es", "*.part.mp4"):
+            for leftover in self.dir.glob(pattern):
+                leftover.unlink(missing_ok=True)
         self.jobs: dict[str, Job] = {}
         self._download_slot = asyncio.Semaphore(1)  # um download por vez poupa o DVR e o Wi-Fi
         self._query_slot = asyncio.Semaphore(2)
@@ -84,7 +97,8 @@ class Clips:
     def request(self, camera: int, filename: str, begin: str, end: str, size: int | None) -> Job:
         job_id = hashlib.sha1(f"{camera}|{filename}|{begin}|{end}".encode()).hexdigest()[:16]
         job = self.jobs.get(job_id)
-        if job and job.state != "erro":
+        # (pronto, mas o arquivo saiu do cache para abrir espaço: baixa de novo)
+        if job and job.state != "erro" and (job.state != "pronto" or self.path(job_id).exists()):
             return job
         job = Job(job_id, camera, filename, begin, end, total=size)
         self.jobs[job_id] = job
@@ -102,36 +116,70 @@ class Clips:
         out = self.path(job.id)
         try:
             async with self._download_slot:
+                # O vídeo cru e o MP4 chegam a existir juntos: precisa do dobro, além da folga.
+                self.room(2 * (job.total or CLIP_GUESS))
                 job.state = "baixando"
                 demux = Demuxer()
+                checked = time.monotonic()
                 with raw.open("wb") as f:
                     async with self._connection() as conn:
                         async for chunk in conn.download(job.filename, job.begin, job.end):
                             job.received += len(chunk)
                             f.write(demux.feed(chunk))
+                            if time.monotonic() - checked >= SPACE_EVERY:  # outra coisa pode estar enchendo o cartão
+                                checked = time.monotonic()
+                                self.room(0)
                 info = demux.info
                 if info.video_frames == 0:
                     raise RuntimeError("o DVR não enviou vídeo para esse trecho")
                 job.state = "convertendo"
+                self.room(raw.stat().st_size)  # o MP4 tem o tamanho do vídeo cru
                 await remux(raw, out, info.codec or "hevc", info.fps or 15, self.cfg.video_aspect)
                 job.state = "pronto"
-                self.prune()
+                self.prune(keep=job.id)
         except Exception as exc:
-            log.warning("falha no clipe %s: %s", job.filename, exc)
-            job.state, job.error = "erro", str(exc) or exc.__class__.__name__
+            text = str(exc) or exc.__class__.__name__
+            if disco.is_full(exc):
+                text = f"o cartão do Pi encheu ({disco.size_text(disco.free_bytes(self.dir) or 0)} livres). Libere espaço no Pi e tente de novo."
+            log.warning("falha no clipe %s: %s", job.filename, text)
+            job.state, job.error = "erro", text
             out.unlink(missing_ok=True)
         finally:
             raw.unlink(missing_ok=True)
 
-    def prune(self) -> None:
-        files = sorted(self.dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
-        total = sum(p.stat().st_size for p in files)
+    def room(self, need: int) -> None:
+        """Garante a folga livre mais `need` bytes, apagando cópias antigas; se não der, NoRoom."""
+        reserve = self.cfg.min_free
+        missing = disco.make_room(self.cfg.data_dir, reserve + need)
+        self.forget_missing()
+        if missing:
+            free = disco.free_bytes(self.dir) or 0
+            text = f"pouco espaço no cartão do Pi: {disco.size_text(free)} livres"
+            if need:
+                text += f", esta gravação precisa de uns {disco.size_text(need)}"
+            raise NoRoom(f"{text} e o Zóio deixa pelo menos {disco.size_text(reserve)} sobrando. Libere espaço no Pi e tente de novo.")
+
+    def prune(self, keep: str | None = None) -> None:
+        """Mantém o cache no limite (ZOIO_CACHE_MAX_MB) e a folga livre no cartão, apagando as
+        cópias mais antigas. `keep`: a que acabou de ficar pronta (alguém vai assistir)."""
+        files = disco.cached_clips(self.cfg.data_dir)
+        total = sum(size for _, size, _ in files)
         limit = self.cfg.cache_max_mb * 1024 * 1024
-        while files and total > limit:
-            victim = files.pop(0)
-            total -= victim.stat().st_size
+        for _, size, victim in files:
+            if total <= limit:
+                break
+            if victim.stem == keep:
+                continue
             victim.unlink(missing_ok=True)
-            self.jobs.pop(victim.stem, None)
+            total -= size
+        disco.make_room(self.cfg.data_dir, self.cfg.min_free, keep={f"{keep}.mp4"} if keep else frozenset())
+        self.forget_missing()
+
+    def forget_missing(self) -> None:
+        """Esquece as cópias prontas que saíram do cache (aqui ou pelo serviço de pessoas)."""
+        for job_id, job in list(self.jobs.items()):
+            if job.state == "pronto" and not self.path(job_id).exists():
+                del self.jobs[job_id]
 
 
 async def remux(src: Path, dst: Path, codec: str, fps: int, aspect: str | None = None) -> None:

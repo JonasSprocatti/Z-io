@@ -311,11 +311,12 @@ class Pessoas:
         if state in (RUNNING, CANCELLING):
             raise PessoasError("pare a busca antes de apagar")
         # (uma busca do PC com o PC desligado já vira "cancelada" ao parar: veja cancel_scan)
+        # Os arquivos saem antes: com o cartão cheio, é isso que libera espaço para o banco gravar.
+        shutil.rmtree(self.scan_dir(scan_id), ignore_errors=True)
         self.db.execute("DELETE FROM rostos WHERE passagem_id IN (SELECT id FROM passagens WHERE busca_id = ?)", (scan_id,))
         self.db.execute("DELETE FROM passagens WHERE busca_id = ?", (scan_id,))
         self.db.execute("DELETE FROM buscas WHERE id = ?", (scan_id,))
         self.db.commit()
-        shutil.rmtree(self.scan_dir(scan_id), ignore_errors=True)
 
     def recover(self) -> None:
         """Na volta do serviço do Pi: a busca que ele rodava volta para a fila (continua de onde

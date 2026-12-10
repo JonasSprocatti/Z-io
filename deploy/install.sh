@@ -12,9 +12,18 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
+# Com o cartão quase cheio, a instalação para no meio (apt, pip): melhor avisar antes.
+FREE_MB="$(df -Pm / | awk 'NR==2 {print $4}')"
+if [[ "${FREE_MB:-0}" -lt 200 ]]; then
+  echo "Pouco espaço no cartão: ${FREE_MB:-?} MB livres. Libere espaço e rode de novo." >&2
+  echo "Como: README, 'Cartão do Pi cheio' (https://github.com/JonasSprocatti/Z-io#cartão-do-pi-cheio)" >&2
+  exit 1
+fi
+
 echo "==> Pacotes do sistema"
 apt-get update -qq
 apt-get install -y -qq python3-venv python3-aiohttp python3-cryptography ffmpeg curl >/dev/null
+apt-get clean  # os pacotes baixados já foram instalados: não precisam ocupar o cartão
 
 echo "==> Usuário e pastas"
 id zoio &>/dev/null || useradd --system --home /var/lib/zoio --shell /usr/sbin/nologin zoio
