@@ -1,7 +1,11 @@
 """Análise das gravações: acompanhamento, rolo de vídeo, a busca inteira contra o DVR simulado e os modelos."""
 
 import asyncio
+import dataclasses
+import json
 import subprocess
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -182,6 +186,129 @@ async def test_scan_without_recordings_and_dvr_down(make_cfg):
     await worker.run_scan(worker.db.scan(scan["id"]))
     scan = worker.db.scan(scan["id"])
     assert scan["state"] == "erro" and "câmera 1" in scan["error"]
+
+
+def box_files(rec, *begins):
+    return [
+        {"Channel": 1, "FileName": f"/idea0/2026-12-08/002/{b[11:].replace(':', '.')}-x[R][@{i}][0].h264", "BeginTime": b,
+         "EndTime": b[:17] + "40", "FileLength": hex(len(rec) // 1024)[2:]}
+        for i, b in enumerate(begins, 1)
+    ]
+
+
+class HangingModels(FakeModels):
+    """O detector trava quando aparece a pessoa, como um decodificador preso fora do Python."""
+
+    def __init__(self):
+        self.release = threading.Event()
+        outer = self
+
+        class Stuck(WhiteBoxDetector):
+            def detect(self, rgb, min_score=0.3):
+                found = super().detect(rgb, min_score)
+                if len(found):
+                    outer.release.wait(20)
+                return found
+
+        self.people = Stuck()
+
+
+async def test_stalled_scan_is_restarted_and_a_point_that_hangs_twice_is_skipped(box_video, make_cfg, monkeypatch, caplog):
+    # Nada anda por STALL_LIMIT: o vigia anota onde travou, mostra no log onde cada parte estava
+    # e fecha o programa com 75 (o systemd ou o atalho do PC abrem de novo).
+    exits, gone = [], threading.Event()
+    monkeypatch.setattr(analise, "_exit", lambda code: (exits.append(code), gone.set()))
+    monkeypatch.setattr(analise, "STALL_LIMIT", 1.0)
+    monkeypatch.setattr(analise, "STALL_CHECK", 0.05)
+    rec = wrap_timed(box_video, START)
+    dvr = await FakeDVR(files=box_files(rec, "2026-12-08 14:00:00"), recording=rec).start()
+    models = HangingModels()
+    try:
+        cfg = make_cfg(dvr.port)
+        worker = Worker(cfg, models=models)
+        scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
+        task = asyncio.create_task(worker.run_scan(worker.db.scan(scan["id"])))
+        assert await asyncio.get_running_loop().run_in_executor(None, gone.wait, 20)
+        assert exits == [analise.STALL_EXIT]
+        mark = json.loads((cfg.data_dir / analise.STALL_FILE).read_text())
+        assert mark == {"scan": scan["id"], "camera": 2, "until": analise.to_ts(START) + 4, "count": 1}  # último quadro antes da pessoa
+        assert "travou" in caplog.text and "vídeo das 14:00:04" in caplog.text
+        models.release.set()  # aqui o programa já teria fechado; solto para o teste terminar
+        await asyncio.wait_for(task, 20)
+    finally:
+        models.release.set()
+        await dvr.stop()
+    assert worker.db.scan(scan["id"])["state"] == DONE
+    assert not (cfg.data_dir / analise.STALL_FILE).exists()  # terminou: esquece onde travou
+
+    # Travou de novo no mesmo ponto: quem retomar pula 1 minuto dali e avisa no andamento.
+    path = cfg.data_dir / analise.STALL_FILE
+    until = analise.to_ts(START) + 4
+    analise._remember_stall(path, 7, 2, until)
+    analise._remember_stall(path, 7, 2, until + 6)
+    assert json.loads(path.read_text())["count"] == 2
+    detail = {"cameras": {"2": {"state": "analisando", "until": "2026-12-08 14:00:04", "people": 0, "stayed": 0}}}
+    again = analise.Scan(worker, {"id": 7, "begin": "2026-12-08 14:00:00", "end": "2026-12-08 15:00:00", "min_stay": 15, "cameras": [2], "detail": detail})
+    assert again.cams[2].until == until + 6 + analise.STALL_SKIP  # do último ponto em que travou
+    assert again.cams[2].errors == ["a análise travou duas vezes no vídeo das 14:00:10: pulei 1 minuto"]
+    other = analise.Scan(worker, {"id": 8, "begin": "2026-12-08 14:00:00", "end": "2026-12-08 15:00:00", "min_stay": 15, "cameras": [2], "detail": detail})
+    assert other.cams[2].until == until and not other.cams[2].errors  # outra busca: nada muda
+    analise._remember_stall(path, 7, 2, until + 300)  # travou em outro ponto: conta de novo
+    assert json.loads(path.read_text())["count"] == 1
+    for broken in ('{"scan": 7, "camera": [2], "until": "x", "count": "2"}', "{", "[]"):  # arquivo estragado: ignora
+        path.write_text(broken)
+        job = analise.Scan(worker, {"id": 7, "begin": "2026-12-08 14:00:00", "end": "2026-12-08 15:00:00", "min_stay": 15, "cameras": [2], "detail": detail})
+        assert job.cams[2].until == until and not job.cams[2].errors
+
+
+def test_stall_on_the_pc_writes_the_details_to_a_file(make_cfg, monkeypatch):
+    # No PC, a janela fica só com o recado; onde cada parte estava vai para dados/travou.txt.
+    exits = []
+    monkeypatch.setattr(analise, "_exit", exits.append)
+    cfg = dataclasses.replace(make_cfg(1), pessoas_server="https://zoio.exemplo.ts.net")
+    worker = Worker(cfg, models=FakeModels())
+    scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
+    job = analise.Scan(worker, worker.db.scan(scan["id"]))
+    job.stalled(901)
+    assert exits == [analise.STALL_EXIT]
+    assert "File" in (cfg.data_dir / "travou.txt").read_text()
+    assert json.loads((cfg.data_dir / analise.STALL_FILE).read_text())["camera"] is None
+
+
+def test_time_left_counts_only_what_was_analyzed_this_time(make_cfg):
+    # Retomada às 14:30 de uma busca de 1 hora: o ritmo é o desta vez, não o de antes de parar.
+    worker = Worker(make_cfg(1), models=FakeModels())
+    scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
+    detail = {"cameras": {"2": {"state": "analisando", "until": "2026-12-08 14:30:00", "people": 3, "stayed": 1}}}
+    worker.db.update_scan(scan["id"], detail=detail)
+    job = analise.Scan(worker, worker.db.scan(scan["id"]))
+    prog = job.cams[2]
+    prog.ranges, prog.state = [(analise.to_ts(START), analise.to_ts(START) + 3600)], "analisando"
+    prog.base = prog.done  # o que camera() faz depois de listar as gravações
+    prog.until += 50  # 50 s de vídeo em 100 s
+    job.started = time.monotonic() - 100
+    job.write_progress(force=True)
+    d = worker.db.scan(scan["id"])
+    assert d["progress"] == pytest.approx(1850 / 3600, abs=1e-3)
+    assert d["detail"]["pace"] == 0.5 and d["detail"]["eta"] == (3600 - 1850) * 2
+
+
+async def test_resumed_scan_lists_the_whole_period(box_video, make_cfg):
+    # Retomando no meio, a lista de gravações ainda é a do período inteiro: senão a
+    # porcentagem passa a contar só o resto e "volta" depois de reiniciar.
+    rec = wrap_timed(box_video, START)
+    files = box_files(rec, "2026-12-08 14:00:00", "2026-12-08 15:30:00")
+    dvr = await FakeDVR(files=files, recording=rec).start()
+    try:
+        worker = Worker(make_cfg(dvr.port), models=FakeModels())
+        scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:31", 15)
+        worker.db.update_scan(scan["id"], detail={"cameras": {"2": {"state": "analisando", "until": "2026-12-08 15:30:10", "people": 1, "stayed": 1}}})
+        await worker.run_scan(worker.db.scan(scan["id"]))
+    finally:
+        await dvr.stop()
+    scan = worker.db.scan(scan["id"])
+    cam = scan["detail"]["cameras"]["2"]
+    assert scan["state"] == DONE and cam["seconds"] == 80 and cam["files"] == 1  # as duas gravações; só a 2ª baixada
 
 
 async def test_photos_are_analyzed(make_cfg):

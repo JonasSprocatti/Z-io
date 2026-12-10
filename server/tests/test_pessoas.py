@@ -72,6 +72,45 @@ def test_cancel_delete_and_recover(db):
     assert db.db.execute("SELECT COUNT(*) FROM rostos").fetchone()[0] == 0
 
 
+def test_idle_says_how_long_a_running_scan_has_not_moved(db, monkeypatch):
+    # O app mostra "atualizado há..." e avisa "Sem avançar há..." por este número (relógio do Pi).
+    clock = [1000.0]
+    monkeypatch.setattr(pp.time, "time", lambda: clock[0])
+    scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    assert db.scan(scan["id"])["idle"] is None  # na fila: não conta
+    assert db.claim_scan(scan["id"])
+    clock[0] += 5
+    assert db.scan(scan["id"])["idle"] == 5
+    db.update_scan(scan["id"], progress=0.1, detail={"cameras": {}})
+    clock[0] += 200
+    assert db.scan(scan["id"])["idle"] == 200 and [b["idle"] for b in db.scans()] == [200]
+    db.update_scan(scan["id"], error=None)  # sem andamento: não conta como andar
+    assert db.scan(scan["id"])["idle"] == 200
+    db.update_scan(scan["id"], detail={"cameras": {}})
+    assert db.scan(scan["id"])["idle"] == 0
+    db.update_scan(scan["id"], state=pp.DONE, progress=1.0)
+    assert db.scan(scan["id"])["idle"] is None
+
+
+def test_scans_table_from_0_8_0_gets_moved_at(tmp_path):
+    store = Store(tmp_path / "zoio.db")
+    store.db.executescript(
+        """
+        CREATE TABLE buscas (id INTEGER PRIMARY KEY, created_at REAL NOT NULL, cameras TEXT NOT NULL, begin TEXT NOT NULL,
+            end TEXT NOT NULL, min_stay INTEGER NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, detail TEXT,
+            error TEXT, started_at REAL, finished_at REAL, requested_by TEXT, runner TEXT NOT NULL DEFAULT 'pi', lease TEXT);
+        INSERT INTO buscas (created_at, cameras, begin, end, min_stay, state, detail)
+            VALUES (1, '2', '2026-12-08 11:40:00', '2026-12-08 21:00:00', 15, 'rodando', '{}');
+        """
+    )
+    db = Pessoas(store, tmp_path)
+    (scan,) = db.scans()
+    assert scan["state"] == pp.RUNNING and scan["idle"] is None  # da versão antiga: sem hora, sem aviso
+    db.update_scan(scan["id"], progress=0.2)
+    assert db.scan(scan["id"])["idle"] == 0
+    store.close()
+
+
 def test_passage_filters_and_counts(db):
     scan = db.create_scan([2, 7], "2026-12-08 11:40", "2026-12-08 21:00")
     add_passage(db, scan["id"], 2, "2026-12-08 14:00:06", 24, True, faces=1)
@@ -196,6 +235,8 @@ async def test_api_scan_flow(client):
     assert (await client.get(f"/api/pessoas/passagens/{pid}/video.mp4", headers=h)).status == 404
     assert (await client.get(f"/api/pessoas/buscas/{scan['id']}/linha", headers=h)).status == 200
     assert (await client.get(f"/api/pessoas/passagens/{pid}/parecidos", headers=h)).status == 200
+    one = await (await client.get(f"/api/pessoas/buscas/{scan['id']}", headers=h)).json()
+    assert one["idle"] is None and one["worker_online"] is False  # na fila; serviço do Pi fora do ar neste teste
     stop = await (await client.post(f"/api/pessoas/buscas/{scan['id']}/parar", json={}, headers=h)).json()
     assert stop["state"] == "cancelada"
     assert (await client.post(f"/api/pessoas/buscas/{scan['id']}/apagar", json={}, headers=h)).status == 200

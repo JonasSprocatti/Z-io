@@ -18,7 +18,7 @@ from . import clips, config, devices, dvrip, esphome, go2rtc
 from .alarms import EventBus
 from .app import create_app
 from .esphome import EspHomeError
-from .pessoas import CANCELLING, RUNNING, Pessoas, PessoasError
+from .pessoas import CANCELLING, RUNNING, STUCK_AFTER, Pessoas, PessoasError
 from .porteiro import GateError, Porteiro
 from .store import Store
 from .xmstream import Demuxer
@@ -293,6 +293,9 @@ def manage_pessoas(cfg: config.Config, args) -> int:
                 pct = f" {scan['progress'] * 100:.0f}%" if scan["state"] in (RUNNING, CANCELLING) else ""
                 eta = f", faltam ~{d.get('eta_text')}" if scan["state"] == RUNNING and d.get("eta") else ""
                 where = " no PC" if scan.get("runner") == "pc" else ""
+                idle = scan.get("idle")
+                if idle is not None:  # há quanto tempo não avança: para saber se travou
+                    eta += f", PARADA há {idle // 60} min" if idle >= STUCK_AFTER else f", atualizada há {idle} s"
                 print(f"#{scan['id']} {scan['state']}{where}{pct}{eta} · câmeras {','.join(map(str, scan['cameras']))} · {scan['begin'][:16]} a {scan['end'][:16]} · {scan['stayed']} ficaram, {scan['total']} passagens")
                 for cam, c in (d.get("cameras") or {}).items():
                     extra = f", até {c['until'][11:16]}" if c.get("until") else ""

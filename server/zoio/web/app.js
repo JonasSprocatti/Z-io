@@ -1202,6 +1202,7 @@ async function updateStatus() {
 const ppl = { scan: null, pc: null, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
 const isAdmin = () => Boolean(state.config?.device?.admin);
 const RUNNING = new Set(['na fila', 'rodando', 'cancelando']);
+const STUCK_AFTER = 180; // segundos sem avançar (o Pi conta): a busca parece parada
 const SCAN_LABEL = { 'na fila': 'Na fila', rodando: 'Analisando', cancelando: 'Parando…', pronta: 'Pronta', cancelada: 'Parada', erro: 'Erro' };
 const CAM_STATE = { 'na fila': 'na fila', listando: 'listando as gravações', analisando: 'analisando', pronta: 'pronta', erro: 'erro' };
 const inputTime = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
@@ -1339,16 +1340,17 @@ async function loadPeopleHome() {
 function scanItem(b) {
   const running = RUNNING.has(b.state);
   const pct = Math.round((b.progress || 0) * 100);
-  const found = b.total ? `${b.stayed} parou${b.stayed === 1 ? '' : 'ram'} · ${b.total} pessoa${b.total === 1 ? '' : 's'} no total` : (b.state === 'pronta' ? 'ninguém apareceu' : '');
+  const found = b.total ? `${b.stayed} ${b.stayed === 1 ? 'parou' : 'pararam'} · ${b.total} pessoa${b.total === 1 ? '' : 's'} no total` : (b.state === 'pronta' ? 'ninguém apareceu' : '');
   const tone = { pronta: b.stayed ? 'warn' : 'ok', erro: 'bad', cancelada: 'muted' }[b.state] ?? 'info';
   const bar = running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null;
   const eta = b.state === 'rodando' ? (b.detail?.eta ? ` · faltam ~${b.detail.eta_text}` : ' · calculando quanto falta…') : '';
   const where = running ? (b.runner === 'pc' ? ` · no PC${pcOn() ? '' : ' (desligado)'}` : ' · no Pi') : '';
+  const stuck = b.state === 'rodando' && b.idle >= STUCK_AFTER ? ` · sem avançar há ${dur(b.idle)}` : '';
   return el('li', { class: 'clickable', onclick: () => { location.hash = `#pessoas/busca/${b.id}`; } },
     evIcon('person-search', tone),
     el('div', { class: 'main' },
       el('div', {}, `${SCAN_LABEL[b.state] ?? b.state}${b.state === 'rodando' ? ` ${pct}%` : ''}`, found ? el('span', { class: 'muted' }, ` · ${found}`) : null),
-      el('div', { class: 'sub' }, `${b.cameras.map(camName).join(', ')} · ${period(b.begin, b.end)}${where}${eta}`),
+      el('div', { class: 'sub' }, `${b.cameras.map(camName).join(', ')} · ${period(b.begin, b.end)}${where}${eta}${stuck}`),
       bar));
 }
 
@@ -1410,19 +1412,29 @@ function renderScanStatus(scan) {
     'na fila': queued,
     rodando: `Analisando no ${onPc ? 'PC' : 'Pi'}: ${pct}%${d.eta ? `, faltam ~${d.eta_text}` : ', calculando quanto falta…'}${onPc && !pcOn() ? ' (o PC parou de responder)' : ''}`,
     cancelando: 'Parando…',
-    pronta: scan.total ? `Pronta: ${scan.stayed} pessoa${scan.stayed === 1 ? '' : 's'} parou${scan.stayed === 1 ? '' : 'ram'} na frente das câmeras, ${scan.total} apareceram no total.` : 'Pronta: ninguém apareceu nas câmeras nesse período.',
+    pronta: scan.total ? `Pronta: ${scan.stayed} pessoa${scan.stayed === 1 ? '' : 's'} ${scan.stayed === 1 ? 'parou' : 'pararam'} na frente das câmeras, ${scan.total} apareceram no total.` : 'Pronta: ninguém apareceu nas câmeras nesse período.',
     cancelada: `Parada antes do fim (${pct}%). O que foi achado até ali está abaixo.`,
     erro: `Erro: ${scan.error ?? 'falha na busca'}`,
   }[scan.state] ?? scan.state;
   const rows = Object.entries(d.cameras ?? {}).map(([cam, c]) => {
     const parts = [CAM_STATE[c.state] ?? c.state];
     if (c.until && c.state === 'analisando') parts[0] += ` (vídeo das ${c.until.slice(11, 16)})`;
-    if (c.people) parts.push(`${c.stayed} parou${c.stayed === 1 ? '' : 'ram'}, ${c.people} no total`);
+    if (c.people) parts.push(`${c.stayed} ${c.stayed === 1 ? 'parou' : 'pararam'}, ${c.people} no total`);
     if (c.bytes) parts.push(`baixado ${gb(c.received)} de ${gb(c.bytes)}`);
     return el('li', {}, el('span', {}, camName(Number(cam))), el('span', {}, parts.join(' · ') + (c.errors?.length ? ` · ${c.errors.join('; ')}` : '')));
   });
+  // Há quanto tempo não avança (o Pi conta, para não depender do relógio do celular): é assim que se vê se travou.
+  const idle = scan.state === 'rodando' ? scan.idle : null;
+  const stuck = idle != null && idle >= STUCK_AFTER;
+  let warn = null;
+  if (scan.state === 'rodando' && !onPc && scan.worker_online === false) {
+    warn = 'O serviço de análise do Pi não está rodando, então a busca não anda. Atualize o Zóio no Pi (sudo ./deploy/install.sh) ou veja o que houve com: sudo systemctl status zoio-pessoas';
+  } else if (stuck && (!onPc || pcOn())) {
+    warn = `Sem avançar há ${dur(idle)}. Se chegar a 15 min, ${onPc ? 'o programa do PC' : 'o Zóio'} recomeça a análise sozinho, de onde parou.`;
+  }
+  const fresh = idle != null && !stuck ? (idle < 10 ? 'atualizado agora' : `atualizado há ${dur(idle)}`) : null;
   // Ritmo em horas de gravação: "MB/s" engana quando quem segura é a análise, não a rede.
-  const tech = [d.pace ? `1 h de gravação a cada ${dur(3600 / d.pace)}` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
+  const tech = [fresh, d.pace ? `1 h de gravação a cada ${dur(3600 / d.pace)}` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
   const other = onPc ? 'pi' : 'pc';
   const move = ['na fila', 'rodando'].includes(scan.state)
     ? el('div', { class: 'ppl-where' },
@@ -1432,6 +1444,7 @@ function renderScanStatus(scan) {
   $('#ppl-scan-status').replaceChildren(...[
     el('div', { class: running ? '' : 'muted' }, head),
     running ? el('div', { class: 'progress' }, el('div', { style: `width:${Math.max(pct, 2)}%` })) : null,
+    warn ? el('p', { class: 'notice ppl-stuck' }, warn) : null,
     rows.length ? el('ul', { class: 'kv ppl-cams' }, ...rows) : null,
     tech && running ? el('div', { class: 'sub muted small-print' }, tech) : null,
     move,

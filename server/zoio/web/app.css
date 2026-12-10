@@ -478,6 +478,7 @@ body:not(.live) .gate-btn { margin-left: auto; }
 .ppl-times .field { flex: 1 1 200px; margin-bottom: 12px; }
 .ppl-times input, #ppl-min, #ppl-runner { display: block; width: 100%; margin-top: 6px; background: var(--bg); }
 #ppl-pc-state { margin-top: -8px; }
+.notice.ppl-stuck { margin: 12px 0 0; }
 .ppl-where { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
 #ppl-form .chips { margin-top: 0; }
 #ppl-person-form input { flex: 1; min-width: 0; background: var(--bg); }
