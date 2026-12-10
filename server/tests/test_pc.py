@@ -43,6 +43,7 @@ def pc_offline(db):
 
 
 def test_pc_takes_only_its_scans_and_resumes_after_restart(db):
+    db.set_pi_enabled(True)
     pi = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
     pc = db.create_scan([7], "2026-12-08 11:40", "2026-12-08 21:00", runner="pc")
     with pytest.raises(PessoasError):
@@ -60,6 +61,7 @@ def test_pc_takes_only_its_scans_and_resumes_after_restart(db):
 
 
 def test_move_between_pi_and_pc(db):
+    db.set_pi_enabled(True)
     scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
     db.move_scan(scan["id"], "pc")  # na fila: só muda de fila
     assert db.next_scan("pi") is None and db.pc_take()[0]["id"] == scan["id"]
@@ -71,7 +73,8 @@ def test_move_between_pi_and_pc(db):
     pc_offline(db)  # ... mas o PC sumiu: o Pi assume
     assert db.next_scan("pi")["id"] == scan["id"] and db.scan_lease(scan["id"]) is None
     db.claim_scan(scan["id"], "pi")
-    db.move_scan(scan["id"], "pc")  # rodando no Pi: o PC só pega depois que o Pi devolver
+    db.set_worker_status(version="teste")  # o serviço do Pi no ar...
+    db.move_scan(scan["id"], "pc")  # ... rodando no Pi: o PC só pega depois que o Pi devolver
     assert db.pc_take() is None
     db.update_scan(scan["id"], state=QUEUED)
     assert db.pc_take()[0]["id"] == scan["id"]
@@ -81,6 +84,7 @@ def test_move_between_pi_and_pc(db):
 
 
 def test_moving_from_a_pc_that_is_off(db):
+    db.set_pi_enabled(True)
     scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00", runner="pc")
     db.pc_take()
     pc_offline(db)
@@ -121,6 +125,8 @@ def test_pc_restart_closes_a_scan_stopped_meanwhile(db):
 
 
 def test_pi_restart_keeps_what_the_pc_holds(db):
+    db.set_pi_enabled(True)
+    db.set_worker_status(version="teste")  # (o Pi caiu depois de receber o pedido)
     held = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00", runner="pc")
     db.pc_take()
     pc_online(db)
@@ -269,6 +275,7 @@ async def test_pc_flow_over_the_api(client):
 async def test_moving_a_running_pc_scan_back_to_the_pi(client):
     admin = await pair_admin(client)
     pc = await pair_pc(client)
+    assert (await (await client.post("/api/pessoas/ajustes", json={"pi": True}, headers=admin.h)).json()) == {"pi": True}
     scan = await (await client.post("/api/pessoas/buscas", json={"cameras": [2], "begin": "2026-12-08 14:00", "end": "2026-12-08 15:00", "runner": "pc"}, headers=admin.h)).json()
     took = await (await client.post("/api/pessoas/pc/pegar", json={}, headers=pc.h)).json()
     h = {**pc.h, LEASE_HEADER: took["lease"]}
@@ -287,6 +294,67 @@ async def test_moving_a_running_pc_scan_back_to_the_pi(client):
     h = {**pc.h, LEASE_HEADER: took["lease"]}
     assert (await (await client.post(f"/api/pessoas/pc/buscas/{scan2['id']}/andamento", json={}, headers=h)).json())["state"] == CANCELLING
     assert (await (await client.post(f"/api/pessoas/pc/buscas/{scan2['id']}/fim", json={"state": QUEUED}, headers=h)).json()) == {"state": CANCELLED}
+
+
+async def test_where_to_analyze_setting(client):
+    admin = await pair_admin(client)
+    common = Phone("comum")
+    await common.register(client)
+    client.devices.approve(common.id, admin=False, by="teste")
+    await common.login(client)
+    home = await (await client.get("/api/pessoas", headers=admin.h)).json()
+    assert home["pi"] is False  # o padrão: só o PC analisa
+    body = {"cameras": [2], "begin": "2026-12-08 14:00", "end": "2026-12-08 15:00"}
+    assert (await (await client.post("/api/pessoas/buscas", json=body, headers=admin.h)).json())["runner"] == "pc"
+    old_app = await (await client.post("/api/pessoas/buscas", json={**body, "runner": "pi"}, headers=admin.h)).json()
+    assert old_app["runner"] == "pc"
+    moved = await client.post(f"/api/pessoas/buscas/{old_app['id']}/onde", json={"runner": "pi"}, headers=admin.h)
+    assert moved.status == 400 and "desligada" in await moved.text()
+    assert (await client.post("/api/pessoas/ajustes", json={"pi": True}, headers=common.h)).status == 403
+    assert (await client.post("/api/pessoas/ajustes", json={"pi": "sim"}, headers=admin.h)).status == 400
+    assert (await (await client.post("/api/pessoas/ajustes", json={"pi": True}, headers=admin.h)).json()) == {"pi": True}
+    scan = await (await client.post("/api/pessoas/buscas", json=body, headers=admin.h)).json()
+    assert scan["runner"] == "pi"
+    one = await (await client.get(f"/api/pessoas/buscas/{scan['id']}", headers=admin.h)).json()
+    assert one["pi"] is True
+    await client.post("/api/pessoas/ajustes", json={"pi": False}, headers=admin.h)
+    assert client.pessoas.scan(scan["id"])["runner"] == "pc"  # a da fila do Pi foi para o PC
+
+
+async def test_pc_gets_the_stop_order_even_with_the_card_full(client, monkeypatch):
+    admin = await pair_admin(client)
+    pc = await pair_pc(client)
+    scan = await (await client.post("/api/pessoas/buscas", json={"cameras": [2], "begin": "2026-12-08 14:00", "end": "2026-12-08 15:00"}, headers=admin.h)).json()
+    took = await (await client.post("/api/pessoas/pc/pegar", json={}, headers=pc.h)).json()
+    h = {**pc.h, LEASE_HEADER: took["lease"]}
+    await client.post(f"/api/pessoas/buscas/{scan['id']}/parar", json={}, headers=admin.h)
+
+    def full(*args, **kw):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(client.pessoas, "update_scan", full)
+    monkeypatch.setattr(client.pessoas, "set_pc_status", full)
+    resp = await client.post(f"/api/pessoas/pc/buscas/{scan['id']}/andamento", json={"progress": 0.5}, headers=h)
+    assert resp.status == 200 and (await resp.json())["state"] == CANCELLING
+
+
+async def test_stop_does_not_wait_for_a_pi_that_cannot_receive(tmp_path, monkeypatch):
+    rdb = zpc.RemoteDB(None, {"id": 1}, "x", tmp_path)
+    rdb.enqueued, rdb.uploaded = 3, 1  # duas pessoas ainda no PC
+    rdb.pi_full = True
+    with pytest.raises(asyncio.TimeoutError):  # rodando: espera o Pi ter espaço (as pessoas não se perdem)
+        await asyncio.wait_for(rdb.drain(), 0.3)
+    rdb.control = (CANCELLING, "pc")  # mandaram parar
+    assert await asyncio.wait_for(rdb.drain(), 1) == (2, "o cartão do Pi estava cheio")
+    rdb.pi_full = False
+    rdb.offline_since = time.monotonic()
+    assert await asyncio.wait_for(rdb.drain(), 1) == (2, "sem contato com o Pi")
+    rdb.offline_since = None
+    monkeypatch.setattr(zpc, "STOP_DRAIN", 0.2)
+    rdb.control = (RUNNING, "pi")  # passar a vez conta igual
+    assert await asyncio.wait_for(rdb.drain(), 2) == (2, "o envio demorou demais")
+    rdb.uploaded = 3
+    assert await rdb.drain() == (0, None)
 
 
 Usage = namedtuple("Usage", "total used free")
@@ -436,6 +504,7 @@ async def test_scan_moves_from_the_pi_to_the_pc_midway(pi, box_video, make_cfg, 
                 time.sleep(0.15)
                 return FakeModels.people.detect(rgb, min_score)
 
+    db.set_pi_enabled(True)  # (só o PC analisa, a não ser que liguem o Pi no app)
     pi_worker = analise.Worker(cfg, models=SlowModels())
     scan = db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
     pi_run = asyncio.create_task(pi_worker.run_scan(db.scan(scan["id"])))
@@ -464,6 +533,41 @@ async def test_scan_moves_from_the_pi_to_the_pc_midway(pi, box_video, make_cfg, 
     passages = db.passages(scan["id"], "todas")
     assert passages and max(p["end"] for p in passages) == "2026-12-08 14:00:30"
     assert min(p["begin"] for p in passages) == "2026-12-08 14:00:06"
+
+
+async def test_stop_from_the_app_while_the_pi_card_is_full(pi, box_video, make_cfg, monkeypatch, tmp_path):  # noqa: F811
+    # O caso de 10/12: o PC achou gente, o Pi estava sem a folga livre e recusava as pessoas,
+    # e mandaram parar. O PC não pode ficar esperando o Pi: para logo e diz o que não chegou.
+    cfg, app, server, dvr = await pi(wrap_timed(box_video, START))
+    db = app["zoio_pessoas"]
+    app["zoio_cfg"].min_free_mb = 10**7  # o cartão do Pi "sem folga": 507 para cada pessoa
+    monkeypatch.setattr(zpc, "RETRY_FIRST", 0.05)
+    monkeypatch.setattr(zpc, "RETRY_MAX", 0.2)
+    monkeypatch.setattr(zpc, "PROGRESS_EVERY", 0.1)
+    scan = db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
+    pc_cfg = pc_config(make_cfg, dvr, server, tmp_path)
+    said: list = []
+    client = await connect_pc(server, monkeypatch, tmp_path, said)
+    try:
+        approval = asyncio.create_task(approve_when_asked(app, said))
+        await client.login()
+        await approval
+        worker = zpc.PcWorker(pc_cfg, client, FakeModels())
+        run = asyncio.create_task(worker.run(once=True))
+        deadline = time.monotonic() + 20
+        while not (worker.current and worker.current.pi_full):  # achou a pessoa e o Pi recusou
+            assert time.monotonic() < deadline and not run.done(), said
+            await asyncio.sleep(0.05)
+        assert db.cancel_scan(scan["id"])["state"] == CANCELLING  # o PC está ligado: ele confirma
+        started = time.monotonic()
+        await asyncio.wait_for(run, 10)
+        assert time.monotonic() - started < 5
+    finally:
+        await client.__aexit__()
+    final = db.scan(scan["id"])
+    assert final["state"] == CANCELLED and final["total"] == 0, final
+    assert "1 pessoa achada no PC não chegou ao Pi (o cartão do Pi estava cheio)" in final["error"]
+    assert any("parada: 1 pessoas achadas" in line for line in said), said
 
 
 def test_progress_never_runs_ahead_of_the_uploads(tmp_path):

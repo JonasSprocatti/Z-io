@@ -33,6 +33,7 @@ def add_passage(db, scan_id, camera=2, begin="2026-12-08 14:00:06", seconds=24.0
 
 
 def test_scan_validation(db):
+    db.set_pi_enabled(True)  # (aqui, a fila do Pi)
     with pytest.raises(PessoasError, match="depois"):
         db.create_scan([2], "2026-12-08 15:00", "2026-12-08 14:00")
     with pytest.raises(PessoasError, match="longo"):
@@ -52,6 +53,8 @@ def test_scan_validation(db):
 
 
 def test_cancel_delete_and_recover(db):
+    db.set_pi_enabled(True)
+    db.set_worker_status(version="teste")  # o serviço do Pi está no ar: ele mesmo confirma que parou
     a = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
     assert db.cancel_scan(a["id"])["state"] == pp.CANCELLED  # na fila: cancela na hora
     b = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
@@ -76,6 +79,7 @@ def test_idle_says_how_long_a_running_scan_has_not_moved(db, monkeypatch):
     # O app mostra "atualizado há..." e avisa "Sem avançar há..." por este número (relógio do Pi).
     clock = [1000.0]
     monkeypatch.setattr(pp.time, "time", lambda: clock[0])
+    db.set_pi_enabled(True)
     scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
     assert db.scan(scan["id"])["idle"] is None  # na fila: não conta
     assert db.claim_scan(scan["id"])
@@ -109,6 +113,109 @@ def test_scans_table_from_0_8_0_gets_moved_at(tmp_path):
     db.update_scan(scan["id"], progress=0.2)
     assert db.scan(scan["id"])["idle"] == 0
     store.close()
+
+
+def test_a_scan_stuck_stopping_before_0_8_3_stops_by_itself(tmp_path, monkeypatch):
+    # Na 0.8.2, uma busca "Parando…" com o PC esperando o Pi cheio ficava assim para sempre.
+    store = Store(tmp_path / "zoio.db")
+    store.db.executescript(
+        """
+        CREATE TABLE buscas (id INTEGER PRIMARY KEY, created_at REAL NOT NULL, cameras TEXT NOT NULL, begin TEXT NOT NULL,
+            end TEXT NOT NULL, min_stay INTEGER NOT NULL, state TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, detail TEXT,
+            error TEXT, started_at REAL, finished_at REAL, requested_by TEXT, runner TEXT NOT NULL DEFAULT 'pi', lease TEXT, moved_at REAL);
+        INSERT INTO buscas (created_at, cameras, begin, end, min_stay, state, detail, runner, lease)
+            VALUES (1, '2', '2026-12-08 11:40:00', '2026-12-08 21:00:00', 15, 'cancelando', '{}', 'pc', 'abc');
+        """
+    )
+    db = Pessoas(store, tmp_path)
+    db.set_pc_status(device="pc1", name="PC", scan=1)  # o PC continua ligado, esperando
+    db.release_stale()
+    assert db.scan_state(1) == pp.CANCELLING
+    monkeypatch.setattr(pp, "ASK_LIMIT", 0.0)
+    db.release_stale()
+    assert db.scan_state(1) == pp.CANCELLED and db.scan_lease(1) is None
+    store.close()
+
+
+def test_analysis_goes_to_the_pc_unless_the_pi_is_turned_on(db):
+    # O padrão (0.8.3): só o PC de casa analisa. O Pi guarda o resultado.
+    assert db.pi_enabled() is False and db.default_runner() == "pc"
+    a = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    b = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00", runner="pi")  # (um app antigo pedindo o Pi)
+    assert a["runner"] == b["runner"] == "pc"
+    assert db.next_scan("pi") is None
+    with pytest.raises(PessoasError, match="desligada"):
+        db.move_scan(a["id"], "pi")
+    db.set_pi_enabled(True)  # mudou de ideia: o Pi analisa também
+    c = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    d = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    assert c["runner"] == "pi" and db.next_scan("pi")["id"] == c["id"]
+    db.set_worker_status(version="teste")
+    assert db.claim_scan(c["id"], "pi")
+    db.set_pi_enabled(False)  # desligou de novo: nada fica com o Pi
+    assert db.scan(d["id"])["runner"] == "pc" and db.scan_control(c["id"]) == (pp.RUNNING, "pc")
+    assert db.pc_take()[0]["id"] == a["id"]  # (a do Pi só vai quando o Pi devolver)
+    db.update_scan(c["id"], guard=True, state=pp.QUEUED)  # o Pi viu e devolveu
+    assert db.scan(c["id"])["asked_at"] is None
+
+
+def test_stop_and_move_never_wait_forever(db, monkeypatch):
+    # Quem está com a busca tem ASK_LIMIT para confirmar; depois disso, o Zóio resolve sem ele.
+    db.set_pi_enabled(True)
+    db.set_worker_status(version="teste")
+    db.set_pc_status(device="pc1", name="PC", scan=None)
+    on_pc = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00", runner="pc")
+    _, lease = db.pc_take()
+    on_pi = db.create_scan([7], "2026-12-08 11:40", "2026-12-08 21:00")
+    assert db.claim_scan(on_pi["id"], "pi")
+    assert db.cancel_scan(on_pc["id"])["state"] == pp.CANCELLING  # o PC está ligado: ele para e confirma
+    assert db.move_scan(on_pi["id"], "pc")["state"] == pp.RUNNING  # o Pi para e devolve
+    db.release_stale()
+    assert db.scan_state(on_pc["id"]) == pp.CANCELLING and db.scan_state(on_pi["id"]) == pp.RUNNING
+    assert db.cancel_scan(on_pc["id"])["state"] == pp.CANCELLING  # apertar de novo não recomeça a contagem
+    monkeypatch.setattr(pp, "ASK_LIMIT", 0.0)  # ... e ninguém confirmou (o PC esperando o Pi cheio, o Pi travado)
+    db.release_stale()
+    stopped, moved = db.scan(on_pc["id"]), db.scan(on_pi["id"])
+    assert stopped["state"] == pp.CANCELLED and stopped["finished_at"] and db.scan_lease(on_pc["id"]) is None
+    assert moved["state"] == pp.QUEUED and moved["runner"] == "pc"
+    # quem estava com elas volta atrasado: não escreve mais nada
+    assert db.update_scan(on_pi["id"], guard=True, progress=0.9) is False and not db.still_mine(on_pi["id"])
+    assert db.pc_take()[0]["id"] == on_pi["id"]
+    assert db.scan_lease(on_pc["id"]) != lease
+
+
+def test_stop_is_immediate_when_nobody_holds_the_scan(db):
+    db.set_pi_enabled(True)
+    scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    assert db.claim_scan(scan["id"], "pi")
+    assert db.cancel_scan(scan["id"])["state"] == pp.CANCELLED  # o serviço do Pi está fora do ar
+
+
+def test_checking_for_stale_scans_does_not_hold_the_database(db):
+    # Um UPDATE sem commit segura o banco para os outros programas (o serviço e o app são
+    # processos diferentes): conferir sem ter o que mudar não pode deixar transação aberta.
+    db.set_worker_status(version="teste")
+    db.set_pi_enabled(True)
+    scan = db.create_scan([2], "2026-12-08 11:40", "2026-12-08 21:00")
+    assert db.claim_scan(scan["id"], "pi")
+    db.set_pi_enabled(False)
+    db.release_stale()
+    assert not db.db.in_transaction
+    db.update_scan(scan["id"], guard=True, state=pp.QUEUED)
+    for _ in range(2):
+        db.release_stale()
+        db.apply_pi_setting()
+        db.next_scan("pi")
+        assert not db.db.in_transaction
+
+
+def test_old_error_texts_are_readable(db):
+    scan = db.create_scan([2, 7], "2026-12-08 11:40", "2026-12-08 21:00")
+    raw = "câmera 2: [Errno 111] Connect call failed ('192.168.1.20', 34567); câmera 7: [Errno 111] Connect call failed ('192.168.1.20', 34567)"
+    db.update_scan(scan["id"], state=pp.FAILED, error=raw)
+    error = db.scan(scan["id"])["error"]
+    assert error.startswith("câmeras 2 e 7: o DVR recusou a conexão em 192.168.1.20:34567") and "DVR_HOST" in error
+    assert db.scans()[0]["error"] == error
 
 
 def test_passage_filters_and_counts(db):

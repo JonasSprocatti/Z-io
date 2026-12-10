@@ -2,7 +2,7 @@
 
 Com o cartão cheio nada funciona direito: o banco não grava, a busca de pessoas para
 no meio e nem a atualização (`git pull`) consegue rodar. Por isso o Zóio deixa sempre
-uma folga livre (ZOIO_MIN_FREE_MB, 1000 MB por padrão):
+uma folga livre (ZOIO_MIN_FREE_MB, 500 MB por padrão):
 
 - antes de baixar ou gravar vídeo, confere o espaço livre;
 - se faltar, apaga as cópias de gravações abertas no app, das mais antigas para as

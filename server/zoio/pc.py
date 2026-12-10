@@ -42,10 +42,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
-from . import __version__, disco, dvrip
+from . import __version__, disco, dvrip, erros
 from .config import Config
 from .devices import PC_ROLE, b64u, fingerprint, login_message
-from .pessoas import CANCELLING, DONE, FAILED, LEASE_HEADER, QUEUED, RUNNING, eta_text
+from .pessoas import CANCELLED, CANCELLING, DONE, FAILED, LEASE_HEADER, QUEUED, RUNNING, eta_text
 
 log = logging.getLogger("zoio.pc")
 
@@ -59,15 +59,64 @@ UPLOAD_QUEUE = 20  # pessoas esperando para ir ao Pi; cheia, a análise espera
 PI_FULL = 507  # o Pi responde isto quando o cartão dele está sem a folga livre
 RETRY_FIRST = 2.0  # envio que falhou: espera isto, e dobra a cada vez até RETRY_MAX
 RETRY_MAX = 60.0
+STOP_DRAIN = 60.0  # mandaram parar (ou passar a vez): espera as pessoas da fila irem para o Pi no máximo isso
 NET_ERRORS = (aiohttp.ClientError, OSError, asyncio.TimeoutError)
+LOG_FILE = "zoio-pc.log"  # na pasta de dados: o detalhe técnico dos erros (a janela fica só com o recado)
 
 SFACE_URL = "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_recognition_sface/face_recognition_sface_2021dec.onnx"
 SFACE_SHA256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
 
 
+window_log = logging.getLogger("zoio.pc.janela")
+
+
 def say(text: str) -> None:
-    """Uma linha na janela, com a hora."""
+    """Uma linha na janela, com a hora (e no arquivo de log, para ver depois)."""
     print(f"{time.strftime('%H:%M:%S')} {text}", flush=True)
+    window_log.info("%s", text)
+
+
+def answer_text(status: int, body) -> str:
+    """Uma resposta de erro do Zóio do Pi, em palavras."""
+    if status == PI_FULL:
+        return "o cartão do Pi está cheio"
+    if status in (502, 503, 504):
+        return "o Zóio do Pi não está respondendo (pode estar reiniciando ou sendo atualizado)"
+    if status >= 500:
+        return f"o Zóio do Pi teve um erro ({status}). No Pi, veja: journalctl -u zoio -n 50"
+    text = body.get("error") if isinstance(body, dict) else body
+    return f"o Zóio respondeu {status}: {str(text or '')[:200]}"
+
+
+class WindowFormatter(logging.Formatter):
+    """Na janela: a hora e o recado. O rastro técnico do erro fica só no arquivo de log."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        text = record.getMessage()
+        if record.exc_info:
+            text += f" (detalhes em {LOG_FILE})"
+        return f"{time.strftime('%H:%M:%S', time.localtime(record.created))} {text}"
+
+
+def setup_logging(cfg: Config, verbose: bool = False) -> None:
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)
+    window = logging.StreamHandler()
+    window.setLevel(logging.DEBUG if verbose else logging.WARNING)
+    window.setFormatter(WindowFormatter())
+    window.addFilter(lambda record: record.name != window_log.name)  # (say() já escreveu na janela)
+    root.addHandler(window)
+    try:
+        from logging.handlers import RotatingFileHandler
+
+        cfg.data_dir.mkdir(parents=True, exist_ok=True)
+        file = RotatingFileHandler(cfg.data_dir / LOG_FILE, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
+    except OSError as exc:
+        print(f"(sem o arquivo de log: {exc})", file=sys.stderr)
+    else:
+        file.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        root.addHandler(file)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
 class Revoked(Exception):
@@ -283,13 +332,17 @@ class RemoteDB:
     def scan_control(self, scan_id: int) -> tuple[str | None, str | None]:
         return self.control
 
-    def update_scan(self, scan_id: int, **fields) -> None:
+    def update_scan(self, scan_id: int, guard: bool = False, **fields) -> None:
+        # (guard é coisa do Pi: aqui quem garante que a busca ainda é do PC é o contrato)
         if "state" in fields:
             self.final = {"state": fields["state"], "error": fields.get("error")}
             return
         keep = {k: v for k, v in fields.items() if k in ("progress", "detail")}
         if keep:
             self.snapshots.append((self.enqueued, keep))
+
+    def still_mine(self, scan_id: int) -> bool:
+        return not self.lost
 
     def add_passage(self, scan_id: int, camera: int, **fields) -> int:
         self.next_id += 1
@@ -371,9 +424,9 @@ class RemoteDB:
                 if status == PI_FULL:
                     self._pi_full()
                 elif 400 <= status < 500:
-                    raise RuntimeError(f"o Zóio recusou a passagem ({status}): {body}")
+                    raise RuntimeError(f"o Zóio recusou a passagem: {answer_text(status, body)}")
                 else:
-                    log.warning("o Zóio respondeu %s ao receber uma pessoa; tento de novo", status)
+                    log.warning("ao receber uma pessoa, %s. Tento de novo.", answer_text(status, body))
             if self.waiting:
                 self.waiting()
             await asyncio.sleep(delay)
@@ -392,15 +445,37 @@ class RemoteDB:
             self.uploaded += 1
             self.queue.task_done()
 
-    async def drain(self) -> None:
-        """Espera as pessoas da fila chegarem ao Pi (ou a busca ser tirada do PC)."""
-        while self.uploaded < self.enqueued and not self.lost:
+    @property
+    def left(self) -> int:
+        """Pessoas achadas aqui que ainda não chegaram ao Pi."""
+        return self.enqueued - self.uploaded
+
+    def stopping(self) -> bool:
+        """Mandaram parar ou passar a vez (a resposta do andamento traz a ordem)."""
+        return self.control[0] == CANCELLING or self.control[1] != "pc"
+
+    async def drain(self) -> tuple[int, str | None]:
+        """Espera as pessoas da fila chegarem ao Pi. Se mandaram parar (ou passar a vez), espera
+        no máximo STOP_DRAIN, e nada se o Pi está sem espaço ou fora do ar: senão a busca ficaria
+        "Parando…" até liberar espaço no Pi. Devolve quantas ficaram sem ir e por quê."""
+        deadline = None
+        while self.left > 0 and not self.lost:
+            if self.stopping():
+                if self.pi_full:
+                    return self.left, "o cartão do Pi estava cheio"
+                if self.offline_since is not None:
+                    return self.left, "sem contato com o Pi"
+                deadline = deadline or time.monotonic() + STOP_DRAIN
+                if time.monotonic() >= deadline:
+                    return self.left, "o envio demorou demais"
             await asyncio.sleep(0.2)
+        return 0, None
 
     def _offline(self, exc: BaseException) -> None:
         if self.offline_since is None:
             self.offline_since = time.monotonic()
-            say(f"Sem contato com o Zóio ({exc.__class__.__name__}: {exc}). A análise continua; tento de novo sozinho.")
+            say(f"Sem contato com o Zóio: {erros.zoio(exc)} A análise continua; tento de novo sozinho.")
+            log.info("sem contato com o Zóio: %r", exc)
 
     def _online(self) -> None:
         if self.offline_since is not None:
@@ -452,7 +527,7 @@ class RemoteDB:
             if status == PI_FULL:
                 self._pi_full()
             else:
-                log.warning("o Zóio respondeu %s ao andamento: %s", status, data)
+                log.warning("ao receber o andamento, %s", answer_text(status, data))
             return
         self._online()
         self.sent.update(body)
@@ -479,7 +554,7 @@ class RemoteDB:
                 if status == PI_FULL:
                     self._pi_full()
                 else:
-                    log.warning("o Zóio respondeu %s ao fim da busca: %s", status, data)
+                    log.warning("ao receber o fim da busca, %s", answer_text(status, data))
             await asyncio.sleep(min(2 ** attempt, RETRY_MAX))
         return None
 
@@ -501,12 +576,25 @@ def progress_line(job, db: RemoteDB) -> str:
             cams.append(f"câmera {cam} no vídeo das {until}")
     people = sum(p.people for p in job.cams.values())
     stayed = sum(p.stayed for p in job.cams.values())
-    parts = [f"{done / total:.0%}", *cams, f"{people} pessoas ({stayed} pararam)", f"download {job.downloaded / 1e6 / elapsed:.1f} MB/s"]
+    parts = [f"{done / total:.0%}", *cams, f"{people} pessoas ({stayed} pararam)"]
+    if db.pi_full:  # a análise espera o Pi ter espaço: velocidade e previsão não querem dizer nada
+        parts.append(f"esperando espaço no cartão do Pi ({db.left} pessoas aqui no PC)")
+        return " · ".join(parts)
+    parts.append(f"download {job.downloaded / 1e6 / elapsed:.1f} MB/s")
     if rate:
         parts.append(f"{rate:.0f}x o tempo real, faltam ~{eta_text((total - done) / rate)}")
     if db.queue.qsize():
         parts.append(f"{db.queue.qsize()} pessoas indo para o Pi")
     return " · ".join(parts)
+
+
+def stop_line(job, db: RemoteDB) -> str:
+    """Mandaram parar ou passar a vez: o que falta para soltar a busca."""
+    what = "Passando a busca para o Pi" if job.handoff or (db.control[1] or "pc") != "pc" else "Parando a busca (pedido do app)"
+    if not db.left:
+        return f"{what}…"
+    full = " (o cartão do Pi está cheio)" if db.pi_full else ""
+    return f"{what}: {db.left} pessoas ainda indo para o Pi{full}…"
 
 
 class PcWorker:
@@ -538,7 +626,8 @@ class PcWorker:
                 status, body = await self.server.request("POST", "/api/pessoas/pc/pegar", json_body=self.status())
             except NET_ERRORS as exc:
                 if not offline:
-                    say(f"Sem contato com o Zóio em {self.server.base} ({exc.__class__.__name__}). O Tailscale está ligado neste PC? Tento de novo a cada {OFFLINE_RETRY:.0f} s.")
+                    say(f"Sem contato com o Zóio em {self.server.base}: {erros.zoio(exc)} Tento de novo a cada {OFFLINE_RETRY:.0f} s.")
+                    log.info("sem contato com o Zóio: %r", exc)
                     offline = True
                 if once:
                     raise
@@ -548,7 +637,7 @@ class PcWorker:
                 say("Contato com o Zóio de volta.")
                 offline = False
             if status != 200 or not isinstance(body, dict):
-                say(f"O Zóio respondeu {status}: {body}. Tento de novo em {OFFLINE_RETRY:.0f} s.")
+                say(f"Não consegui pedir uma busca: {answer_text(status, body)}. Tento de novo em {OFFLINE_RETRY:.0f} s.")
                 if once:
                     return
                 await asyncio.sleep(OFFLINE_RETRY)
@@ -586,22 +675,29 @@ class PcWorker:
         reporter = asyncio.create_task(self._report(job, db))
         tasks = [asyncio.create_task(db.uploader()), reporter]
         final = None
+        note = None
         try:
             try:
                 await job.run()
             except Exception as exc:
                 if disco.is_full(exc):  # o disco do PC encheu: devolve para a fila e continua depois
-                    say(f"O disco do PC encheu ({exc}). A busca volta para a fila e continua de onde parou quando liberar espaço.")
+                    say("O disco do PC encheu. A busca volta para a fila e continua de onde parou quando liberar espaço.")
                     db.final = {"state": QUEUED, "error": None}
                 else:
-                    log.exception("busca %d falhou", scan["id"])
-                    db.final = {"state": FAILED, "error": str(exc) or exc.__class__.__name__}
-            await db.drain()
+                    reason = job.explain(exc)
+                    log.error("busca %d falhou: %s", scan["id"], reason, exc_info=True)
+                    db.final = {"state": FAILED, "error": reason}
+            left, why = await db.drain()
             reporter.cancel()  # daqui em diante, só o fim (um andamento atrasado chegaria depois dele)
             await asyncio.gather(reporter, return_exceptions=True)
             state = (db.final or {}).get("state") or FAILED
+            error = (db.final or {}).get("error")
+            if left and state != QUEUED:  # (passando a vez, quem continuar acha essas pessoas de novo)
+                note = f"{left} {'pessoa achada' if left == 1 else 'pessoas achadas'} no PC não {'chegou' if left == 1 else 'chegaram'} ao Pi ({why})"
+                state = CANCELLED if state == DONE else state  # (pararam no fim da entrega)
+                error = f"{error}; {note}" if error else note
             if not db.lost:
-                final = await db.finish(state, (db.final or {}).get("error"))
+                final = await db.finish(state, error)
         except asyncio.CancelledError:
             # Fechou a janela (Ctrl+C): devolve para a fila do PC, com o andamento que o Pi já tem.
             if not db.lost:
@@ -618,20 +714,27 @@ class PcWorker:
         stayed = sum(p.stayed for p in job.cams.values())
         if final == DONE:
             say(f"Busca {scan['id']} pronta: {people} pessoas, {stayed} pararam na frente. Veja no app, aba Pessoas.")
-        elif final == QUEUED:
+        elif final == QUEUED and job.handoff:
             say(f"Busca {scan['id']} passada para o Pi.")
-        elif final:
-            say(f"Busca {scan['id']} terminou: {final}." + (f" {db.final.get('error')}" if db.final and db.final.get("error") else ""))
+        elif final == CANCELLED:
+            say(f"Busca {scan['id']} parada: {people} pessoas achadas até ali." + (f" {note[0].upper()}{note[1:]}." if note else ""))
+        elif final == FAILED:
+            say(f"Busca {scan['id']} não deu certo: {(db.final or {}).get('error') or 'erro'}.")
         return final
 
     async def _report(self, job, db: RemoteDB) -> None:
         last = time.monotonic()
+        stopping = False
         while True:
             await asyncio.sleep(PROGRESS_EVERY)
             await db.flush()
+            if db.lost:
+                continue
+            if (job.cancelled or db.stopping()) and not stopping:  # avisa na hora que viu a ordem
+                stopping, last = True, 0.0
             if time.monotonic() - last >= REPORT_EVERY:
                 last = time.monotonic()
-                say(progress_line(job, db))
+                say(stop_line(job, db) if stopping else progress_line(job, db))
 
 
 # ---------------------------------------------------------------- preparação
@@ -669,15 +772,25 @@ async def ensure_face_model(cfg: Config) -> None:
 
 
 async def check_dvr(cfg: Config) -> None:
-    try:
-        async with dvrip.Connection(cfg.dvr_host, cfg.dvr_port, cfg.dvr_user, cfg.dvr_pass, timeout=15) as conn:
-            clock = await conn.clock()
-    except Exception as exc:
-        raise SystemExit(
-            f"Não consegui entrar no DVR em {cfg.dvr_host}:{cfg.dvr_port} ({exc.__class__.__name__}: {exc}).\n"
-            "Confira DVR_HOST, DVR_USER e DVR_PASS no arquivo de configuração e se este PC está na rede de casa."
-        )
-    say(f"DVR ok em {cfg.dvr_host} (relógio do DVR: {clock}).")
+    """Confere o DVR antes de pedir buscas. Fora do ar ou fora de alcance: espera e tenta de
+    novo. Usuário ou senha errados: fecha, porque insistir faz o DVR bloquear o usuário."""
+    shown = False
+    while True:
+        try:
+            async with dvrip.Connection(cfg.dvr_host, cfg.dvr_port, cfg.dvr_user, cfg.dvr_pass, timeout=15) as conn:
+                clock = await conn.clock()
+        except Exception as exc:
+            reason = erros.dvr(exc, cfg.dvr_host, cfg.dvr_port)
+            log.info("DVR: %r", exc)
+            if isinstance(exc, dvrip.DVRIPError) and "login" in str(exc):
+                raise SystemExit(f"Não consegui entrar no DVR: {reason}.\nO IP, o usuário e a senha do DVR ficam no arquivo pc.env, na pasta do Zóio neste PC.")
+            if not shown:
+                say(f"Não consegui falar com o DVR: {reason}. Tento de novo a cada {OFFLINE_RETRY:.0f} s.")
+                shown = True
+            await asyncio.sleep(OFFLINE_RETRY)
+            continue
+        say(f"DVR ok em {cfg.dvr_host} (relógio do DVR: {clock}).")
+        return
 
 
 @contextlib.contextmanager
@@ -720,14 +833,14 @@ async def main(cfg: Config) -> None:
                 await server.login()
                 break
             except NET_ERRORS as exc:
-                say(f"Não consegui falar com o Zóio em {server.base} ({exc.__class__.__name__}: {exc}).")
-                say(f"O Tailscale está ligado e conectado neste PC? Tento de novo em {OFFLINE_RETRY:.0f} s.")
+                say(f"Não consegui falar com o Zóio em {server.base}: {erros.zoio(exc)} Tento de novo em {OFFLINE_RETRY:.0f} s.")
+                log.info("entrada no Zóio: %r", exc)
                 await asyncio.sleep(OFFLINE_RETRY)
         say(f"Conectado ao Zóio em {server.base}.")
         await PcWorker(cfg, server, models).run()
 
 
-def run_pc(cfg: Config) -> int:
+def run_pc(cfg: Config, verbose: bool = False) -> int:
     """`zoio pessoas pc`: deixa o PC de casa fazendo as buscas marcadas para ele."""
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):
@@ -736,6 +849,7 @@ def run_pc(cfg: Config) -> int:
         print("Falta ZOIO_SERVIDOR no arquivo de configuração: o endereço do app, ex.: https://seu-pi.tailXXXX.ts.net", file=sys.stderr)
         return 2
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
+    setup_logging(cfg, verbose)
     with single_instance(cfg.data_dir / "pc.lock"):
         try:
             asyncio.run(main(cfg))
