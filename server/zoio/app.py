@@ -652,7 +652,20 @@ PC_PUBLIC = ("online", "name", "version", "threads", "cpus", "faces", "system", 
 async def api_pessoas(request: web.Request) -> web.Response:
     db = _pessoas(request)
     db.release_stale()
-    return web.json_response({"worker": db.worker_status(), "pc": _pc_public(db), "buscas": db.scans(), "procuradas": db.people()})
+    # pi: o Pi também analisa buscas (desligado por padrão: só o PC de casa analisa)
+    return web.json_response({"worker": db.worker_status(), "pc": _pc_public(db), "pi": db.pi_enabled(), "buscas": db.scans(), "procuradas": db.people()})
+
+
+async def api_pessoas_settings(request: web.Request) -> web.Response:
+    """Onde analisar: `{"pi": true}` deixa o Pi analisar também; `false` (o padrão) manda
+    todas as buscas para o PC de casa, inclusive as da fila do Pi e a que ele está fazendo."""
+    db = _pessoas(request)
+    body = await json_body(request)
+    if not isinstance(body.get("pi"), bool):
+        raise web.HTTPBadRequest(text="informe pi: true ou false")
+    db.set_pi_enabled(body["pi"])
+    log.info("análise no Pi %s", "ligada" if body["pi"] else "desligada")
+    return web.json_response({"pi": db.pi_enabled()})
 
 
 async def api_pessoas_scan_create(request: web.Request) -> web.Response:
@@ -667,8 +680,8 @@ async def api_pessoas_scan_create(request: web.Request) -> web.Response:
     min_stay = body.get("min_stay", 15)
     if isinstance(min_stay, bool) or not isinstance(min_stay, int):
         raise web.HTTPBadRequest(text="tempo mínimo inválido")
-    runner = body.get("runner", "pi")
-    if runner not in RUNNERS:
+    runner = body.get("runner") or None  # sem dizer: o PC de casa (ou o Pi, se a análise no Pi estiver ligada)
+    if runner is not None and runner not in RUNNERS:
         raise web.HTTPBadRequest(text="escolha onde processar: pi ou pc")
     try:
         scan = db.create_scan(cameras, body.get("begin"), body.get("end"), min_stay, by=me["name"] if me else None, runner=runner)
@@ -701,7 +714,9 @@ async def api_pessoas_scan(request: web.Request) -> web.Response:
     # worker_online: com o serviço do Pi fora do ar, a busca do Pi não anda (o app avisa na própria busca)
     # disk: com o cartão do Pi cheio, a busca espera (no Pi) ou as pessoas achadas esperam no PC
     cfg = request.app[CFG]
-    return web.json_response({**scan, "pc": _pc_public(db), "worker_online": db.worker_status()["online"], "disk": disco.status(cfg.data_dir, cfg.min_free)})
+    return web.json_response({
+        **scan, "pc": _pc_public(db), "pi": db.pi_enabled(), "worker_online": db.worker_status()["online"], "disk": disco.status(cfg.data_dir, cfg.min_free),
+    })
 
 
 async def api_pessoas_scan_timeline(request: web.Request) -> web.Response:
@@ -943,16 +958,23 @@ async def api_pc_progress(request: web.Request) -> web.Response:
     db, device, scan_id = _pc_scan(request)
     body = await json_body(request)
     state, runner = db.scan_control(scan_id)
-    if state in (RUNNING, CANCELLING):
-        fields: dict = {}
-        progress = _number(body.get("progress"), 0, 1)
-        if progress is not None:
-            fields["progress"] = round(progress, 4)
-        if isinstance(body.get("detail"), dict):
-            fields["detail"] = body["detail"]
-        if fields:
-            db.update_scan(scan_id, **fields)
-    db.set_pc_status(device=device["id"], name=device["name"], scan=scan_id)
+    try:
+        if state in (RUNNING, CANCELLING):
+            fields: dict = {}
+            progress = _number(body.get("progress"), 0, 1)
+            if progress is not None:
+                fields["progress"] = round(progress, 4)
+            if isinstance(body.get("detail"), dict):
+                fields["detail"] = body["detail"]
+            if fields:
+                db.update_scan(scan_id, **fields)
+        db.set_pc_status(device=device["id"], name=device["name"], scan=scan_id)
+    except Exception as exc:
+        if not disco.is_full(exc):
+            raise
+        # Cartão cheio: o andamento não grava, mas a ordem de parar ou passar a vez tem que chegar ao PC.
+        disco.rollback(request.app[STORE].db)
+        log.warning("cartão cheio: o andamento do PC não foi gravado (%s)", exc)
     return web.json_response({"state": state, "runner": runner})
 
 
@@ -1431,6 +1453,7 @@ def create_app(cfg: Config, enable_push: bool = True) -> web.Application:
     r.add_get("/api/portaria/photos/{id}.jpg", api_portaria_photo)
     r.add_get(TALK_PATH, api_portaria_conversa)
     r.add_get("/api/pessoas", api_pessoas)
+    r.add_post("/api/pessoas/ajustes", api_pessoas_settings)
     r.add_post("/api/pessoas/buscas", api_pessoas_scan_create)
     r.add_get("/api/pessoas/buscas/{id}", api_pessoas_scan)
     r.add_get("/api/pessoas/buscas/{id}/linha", api_pessoas_scan_timeline)

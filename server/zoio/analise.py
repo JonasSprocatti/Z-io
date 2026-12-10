@@ -14,8 +14,10 @@ Para cada câmera de uma busca:
    tempo mínimo, um vídeo do começo ao fim da visita.
 
 O Pi 3 leva perto de um segundo por quadro analisado: 9 horas de gravação de
-duas câmeras levam a noite toda. Por isso a mesma análise também roda no PC de
-casa (pc.py), que baixa direto do DVR e manda o resultado para o Pi.
+duas câmeras levam a noite toda. Por isso a mesma análise roda no PC de casa
+(pc.py), que baixa direto do DVR e manda o resultado para o Pi. Por padrão só o
+PC analisa: o serviço do Pi só lê as fotos de "Procurar por foto" e analisa
+buscas se alguém ligar isso no app (Pessoas › "Deixar o Pi analisar também").
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import faulthandler
+import gc
 import json
 import logging
 import os
@@ -38,14 +41,16 @@ import av
 import numpy as np
 from PIL import Image, ImageDraw
 
-from . import __version__, disco, dvrip
+from . import __version__, disco, dvrip, erros
 from .clips import remux
 from .config import Config
 from .pessoas import (
-    CANCELLED, CANCELLING, DONE, DVR_TIME, FAILED, PHOTO_FAILED, PHOTO_NO_FACE, PHOTO_READY, QUEUED, Pessoas, eta_text,
+    CANCELLED, CANCELLING, DONE, DVR_TIME, FAILED, PHOTO_FAILED, PHOTO_NO_FACE, PHOTO_READY, QUEUED, RUNNING, Pessoas, eta_text,
 )
 from .store import Store
-from .visao import FaceShot, Models, align_face, appearance, benchmark, face_pose, is_night, resize
+from .visao import (
+    FACE_ID_MODEL, FACE_MODEL, PERSON_MODEL, FaceShot, Models, align_face, appearance, benchmark, face_pose, find_model, is_night, resize,
+)
 from .xmstream import Demuxer, Frame
 
 log = logging.getLogger(__name__)
@@ -78,6 +83,10 @@ STALL_FILE = "travou.json"
 # Espaço livre (disco.py): abaixo da folga, a busca espera em vez de encher o cartão.
 SPACE_EVERY = 5.0  # confere o espaço livre no máximo a cada tantos segundos
 SPACE_WAIT = 30.0  # sem espaço: espera tanto e confere de novo
+# Modelos no Pi: só carregam quando precisa (uma foto para ler, ou uma busca com a análise
+# no Pi ligada). Sem uso por MODEL_IDLE e com a análise no Pi desligada, saem da memória.
+MODEL_IDLE = 600.0
+LOAD_RETRY = 60.0  # não carregaram: tenta de novo depois de tanto tempo
 _exit = os._exit  # os testes trocam
 
 EPOCH = datetime(1970, 1, 1)
@@ -668,6 +677,7 @@ class Scan:
             self.cams[c] = p
         self.runner = scan.get("runner") or "pi"
         self.cancelled = False
+        self.lost = False  # a busca foi tirada daqui (resolvida no app sem esperar): não grava mais nada
         self.handoff = False  # a busca mudou de lugar (Pi ↔ PC): para aqui e volta para a fila
         self.started = time.monotonic()
         self.moved = self.started  # última vez que baixou ou analisou algo (para o vigia)
@@ -684,6 +694,22 @@ class Scan:
 
     def connection(self) -> dvrip.Connection:
         return dvrip.Connection(self.cfg.dvr_host, self.cfg.dvr_port, self.cfg.dvr_user, self.cfg.dvr_pass, timeout=15)
+
+    def explain(self, exc: BaseException) -> str:
+        """O erro em português claro, com o que fazer (o original vai para o log)."""
+        return erros.dvr(exc, self.cfg.dvr_host, self.cfg.dvr_port)
+
+    def lose(self) -> None:
+        """A busca não está mais aqui: mandaram parar ou mudar de lugar e quem estava com ela
+        não confirmou a tempo, então o app resolveu sem esperar (Pessoas.release_stale). Para
+        sem gravar mais nada nela, para não misturar com quem continuar."""
+        if self.lost:
+            return
+        self.lost = self.cancelled = True
+        if hasattr(self.db, "lose"):  # no PC: o programa avisa na janela e para de mandar
+            self.db.lose()
+        else:
+            log.warning("busca %d saiu deste serviço (parada ou passada para outro lugar no app): parando sem gravar mais nada", self.id)
 
     async def run(self) -> None:
         stop = threading.Event()
@@ -736,7 +762,9 @@ class Scan:
         log.warning("busca %d, câmera %d: travou duas vezes no vídeo das %s; pulando 1 minuto", self.id, prog.camera, fmt(until)[11:19])
 
     async def _run(self) -> None:
-        self.db.update_scan(self.id, started_at=self.scan.get("started_at") or time.time(), error=None)
+        if self.db.update_scan(self.id, guard=True, started_at=self.scan.get("started_at") or time.time(), error=None) is False:
+            self.lose()  # (no Pi: tirada dele entre pegar da fila e começar)
+            return
         self.dir.mkdir(parents=True, exist_ok=True)
         failed = []
         for cam, prog in self.cams.items():
@@ -759,24 +787,31 @@ class Scan:
                         await self.wait_for_room(full=True)
                         if not self.cancelled:
                             continue
-                    log.exception("busca %d, câmera %d: falhou", self.id, cam)
+                    reason = self.explain(exc)
+                    log.error("busca %d, câmera %d: %s", self.id, cam, reason, exc_info=True)
                     prog.state = "erro"
-                    prog.errors.append(str(exc) or exc.__class__.__name__)
+                    prog.errors.append(reason)
                     failed.append(cam)
                 break
             self.write_progress(force=True)
+        if self.lost:
+            return
         if self.handoff and self.db.scan_control(self.id)[0] == CANCELLING:
             self.handoff = False  # mandaram parar enquanto ela mudava de lugar: para de vez
         if self.handoff:
             state = QUEUED
         else:
             state = CANCELLED if self.cancelled else (FAILED if failed and len(failed) == len(self.cams) else DONE)
-        error = "; ".join(f"câmera {c}: {self.cams[c].errors[-1]}" for c in failed if self.cams[c].errors) or None
+        error = erros.by_camera({c: self.cams[c].errors[-1] for c in failed if self.cams[c].errors})
         self.write_progress(force=True)
+        if self.lost:
+            return
         fields = {"state": state, "finished_at": None if state == QUEUED else time.time(), "error": None if state == QUEUED else error}
         if state == DONE:
             fields["progress"] = 1.0
-        self.db.update_scan(self.id, **fields)
+        if self.db.update_scan(self.id, guard=True, **fields) is False:
+            self.lose()
+            return
         removed = self.db.prune_videos(self.cfg.pessoas_max_mb * 1024 * 1024)
         if removed:
             log.info("apaguei %d vídeos antigos de buscas para caber no limite", removed)
@@ -862,10 +897,11 @@ class Scan:
                         # (o que já foi analisado fica de fora). Não conta como tentativa.
                         await self.wait_for_room(full=not isinstance(exc, NoSpace))
                         continue
-                    msg = f"{str(entry.get('BeginTime', '?'))[11:16]}: {exc or exc.__class__.__name__}"
-                    log.warning("busca %d, câmera %d, tentativa %d: %s", self.id, cam, attempt, msg)
+                    when = str(entry.get("BeginTime", "?"))[11:16]
+                    reason = self.explain(exc)
+                    log.warning("busca %d, câmera %d, gravação das %s, tentativa %d: %s (%s: %s)", self.id, cam, when, attempt, reason, exc.__class__.__name__, exc)
                     if attempt == 3:
-                        prog.errors.append(f"gravação das {msg}")
+                        prog.errors.append(f"a gravação das {when} não veio depois de 3 tentativas: {reason}")
                         break
                     await asyncio.sleep(5 * attempt)
                     attempt += 1
@@ -937,6 +973,9 @@ class Scan:
             return
         if not self.has_room():
             await self.wait_for_room()
+        if self.lost or not self.db.still_mine(self.id):
+            self.lose()  # (quem continuar acha esta pessoa de novo: não duplica)
+            return
         still = tr.is_still()
         stayed = tr.seconds >= self.min_stay and not still
         look = tr.look()
@@ -971,10 +1010,13 @@ class Scan:
     def write_progress(self, force: bool = False) -> None:
         now = time.monotonic()
         self.moved = now
-        if not force and now - self.last_write < PROGRESS_EVERY:
+        if self.lost or (not force and now - self.last_write < PROGRESS_EVERY):
             return
         self.last_write = now
         state, runner = self.db.scan_control(self.id)
+        if state not in (RUNNING, CANCELLING):  # resolvida no app sem esperar por quem está aqui
+            self.lose()
+            return
         if state == CANCELLING:
             self.cancelled = True
         elif runner and runner != self.runner and not self.cancelled:
@@ -997,7 +1039,7 @@ class Scan:
             "space": self.space,
         }
         try:
-            self.db.update_scan(self.id, progress=round(progress, 4), detail=detail)
+            wrote = self.db.update_scan(self.id, guard=True, progress=round(progress, 4), detail=detail)
         except Exception as exc:
             if not disco.is_full(exc):
                 raise
@@ -1007,6 +1049,8 @@ class Scan:
             self.db_full = True
         else:
             self.db_full = False
+            if wrote is False:  # (no Pi) tirada dele entre conferir e gravar
+                self.lose()
 
     @property
     def where(self) -> str:
@@ -1067,8 +1111,15 @@ def _forget_stall(path: Path, scan_id: int) -> None:
 # ---------------------------------------------------------------- serviço
 
 
+def missing_models() -> list[str]:
+    """Os modelos que não estão instalados (sem carregar nenhum)."""
+    return [name for name in (PERSON_MODEL, FACE_MODEL, FACE_ID_MODEL) if find_model(name) is None]
+
+
 class Worker:
-    """Serviço zoio-pessoas: pega as buscas da fila (uma por vez) e analisa as fotos enviadas."""
+    """Serviço zoio-pessoas: lê as fotos de "Procurar por foto" e, com a análise no Pi
+    ligada no app, pega as buscas da fila do Pi (uma por vez). Com ela desligada (o
+    padrão), o Pi não analisa vídeo: as buscas vão para o PC de casa."""
 
     def __init__(self, cfg: Config, models: Models | None = None):
         self.cfg = cfg
@@ -1076,34 +1127,63 @@ class Worker:
         self.store = Store(cfg.data_dir / "zoio.db")
         self.db = Pessoas(self.store, cfg.data_dir)
         self.models = models
+        self.own_models = models is None  # carregados aqui: saem da memória quando não servem
+        self.used = time.monotonic()  # última vez que os modelos foram usados
+        self.load_failed: float | None = None
+        self.loading: asyncio.Lock | None = None
         self.error: str | None = None
         self.pool = ThreadPoolExecutor(1, thread_name_prefix="analise")
         self.photo_pool = ThreadPoolExecutor(1, thread_name_prefix="fotos")
         self.current: Scan | None = None
         self.bench: dict = {}
 
-    def load_models(self) -> None:
-        if self.models is None:
-            self.models = Models(self.cfg.pessoas_threads)
+    async def ensure_models(self) -> bool:
+        """Carrega os modelos na primeira vez que precisa (uma busca no Pi ou uma foto)."""
+        self.used = time.monotonic()
+        if self.models is not None:
+            return True
+        if self.load_failed is not None and time.monotonic() - self.load_failed < LOAD_RETRY:
+            return False
+        self.loading = self.loading or asyncio.Lock()
+        async with self.loading:  # (as fotos e a busca podem pedir ao mesmo tempo)
+            if self.models is None:
+                try:
+                    self.models = await asyncio.get_running_loop().run_in_executor(self.photo_pool, Models, self.cfg.pessoas_threads)
+                except Exception as exc:
+                    self.load_failed = time.monotonic()
+                    self.error = f"não consegui carregar os modelos: {erros.plain(exc)}"
+                    log.exception("%s", self.error)
+                    return False
+                self.load_failed = self.error = None
+                log.info("modelos carregados")
+        return True
+
+    def maybe_unload(self) -> None:
+        """Com a análise no Pi desligada, os modelos só servem para ler fotos: depois de
+        MODEL_IDLE sem uso, saem da memória (o Pi 3 tem 1 GB). Voltam na próxima foto."""
+        if self.models is None or not self.own_models or self.current is not None:
+            return
+        if time.monotonic() - self.used < MODEL_IDLE or self.db.pi_enabled():
+            return
+        self.models = None
+        gc.collect()
+        log.info("modelos fora da memória (a análise no Pi está desligada)")
 
     def heartbeat(self) -> None:
         cur = self.current
+        missing = list(self.models.missing) if self.models is not None else missing_models()
         self.db.set_worker_status(
             version=__version__,
-            ok=self.models is not None,
+            ok=self.error is None,
             error=self.error,
-            faces=bool(self.models and self.models.face_ready),
-            missing=self.models.missing if self.models else [],
+            faces=FACE_MODEL not in missing and FACE_ID_MODEL not in missing,
+            missing=missing,
+            loaded=self.models is not None,
             scan=cur.id if cur else None,
             benchmark=self.bench,
         )
 
     async def run(self) -> None:
-        try:
-            self.load_models()
-        except Exception as exc:
-            self.error = f"não consegui carregar os modelos: {exc}"
-            log.error("%s", self.error)
         self.clean_leftovers()
         beat = asyncio.create_task(self._beat())
         photos = asyncio.create_task(self._photos())
@@ -1114,9 +1194,13 @@ class Worker:
                     if recover:
                         self.db.recover()
                         recover = False
-                    scan = self.db.next_scan("pi") if self.models else None
+                    scan = self.db.next_scan("pi")  # nenhuma com a análise no Pi desligada (o padrão)
                     if scan is None:
+                        self.maybe_unload()
                         await asyncio.sleep(3)
+                        continue
+                    if not await self.ensure_models():
+                        await asyncio.sleep(3)  # (o heartbeat mostra o erro no app; tenta de novo em LOAD_RETRY)
                         continue
                     await self.run_scan(scan)
                 except Exception as exc:
@@ -1149,8 +1233,9 @@ class Worker:
         except Exception as exc:
             if disco.is_full(exc):
                 raise  # disco cheio: run() espera liberar espaço e a busca continua depois
-            log.exception("busca %d falhou", scan["id"])
-            self.db.update_scan(scan["id"], state=FAILED, error=str(exc) or exc.__class__.__name__, finished_at=time.time())
+            reason = self.current.explain(exc)
+            log.error("busca %d falhou: %s", scan["id"], reason, exc_info=True)
+            self.db.update_scan(scan["id"], guard=True, state=FAILED, error=reason, finished_at=time.time())
         finally:
             self.current = None
             self.heartbeat()
@@ -1168,8 +1253,10 @@ class Worker:
         while True:
             pause = 2.0
             try:
-                for photo in self.db.pending_photos() if self.models else []:
-                    await self.process_photo(loop, photo)
+                pending = self.db.pending_photos()
+                if pending and await self.ensure_models():
+                    for photo in pending:
+                        await self.process_photo(loop, photo)
             except Exception as exc:
                 if disco.is_full(exc):  # não grava o resultado: tenta de novo com calma
                     disco.rollback(self.db.db)
@@ -1180,9 +1267,13 @@ class Worker:
             await asyncio.sleep(pause)
 
     async def process_photo(self, loop, photo: dict) -> None:
+        models = self.models
+        if models is None:
+            return
+        self.used = time.monotonic()
         path = self.db.photo_path(photo["id"])
         try:
-            result = await loop.run_in_executor(self.photo_pool, self.models.photo, path)
+            result = await loop.run_in_executor(self.photo_pool, models.photo, path)
         except Exception as exc:
             self.db.set_photo_result(photo["id"], PHOTO_FAILED, error=f"não consegui abrir a foto ({exc.__class__.__name__})")
             return
@@ -1191,7 +1282,7 @@ class Worker:
             f = result["face"]
             self.db.set_photo_result(photo["id"], PHOTO_READY, [(round(f.quality, 3), f.embedding.astype(np.float32).tobytes())], look.tobytes() if look is not None else None, result["faces"])
         else:
-            msg = None if self.models.face_ready else "sem o modelo de rostos (sface.onnx); rode o instalador de novo"
+            msg = None if models.face_ready else "sem o modelo de rostos (sface.onnx); rode o instalador de novo"
             self.db.set_photo_result(photo["id"], PHOTO_NO_FACE, None, look.tobytes() if look is not None else None, 0, msg)
 
 

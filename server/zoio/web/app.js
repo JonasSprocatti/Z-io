@@ -11,8 +11,44 @@ const store = {
   set(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* modo privado */ } },
 };
 
+// Erros em palavras: sem internet, Pi fora do ar, respostas padrão do servidor.
+const HTTP_TEXT = {
+  413: 'O arquivo é grande demais.',
+  502: 'O Zóio não está respondendo no Pi (pode estar reiniciando ou sendo atualizado). Tente de novo em instantes.',
+  503: 'O Zóio não está respondendo no Pi (pode estar reiniciando ou sendo atualizado). Tente de novo em instantes.',
+  504: 'O Pi demorou demais para responder. Tente de novo.',
+  507: 'O cartão do Pi está cheio: libere espaço no Pi e tente de novo.',
+};
+
+async function send(path, init) {
+  try {
+    return await fetch(path, init);
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    throw new Error(navigator.onLine === false
+      ? 'Sem internet neste aparelho.'
+      : 'Sem conexão com o Pi. Confira a internet e se a VPN (Tailscale) está ligada.');
+  }
+}
+
+async function failure(res) {
+  let text = '';
+  try { text = (await res.text()).trim(); } catch { /* resposta cortada */ }
+  try {
+    const data = JSON.parse(text);
+    if (typeof data?.error === 'string') text = data.error;
+  } catch { /* texto simples */ }
+  // Corpo padrão do servidor ("500: Internal Server Error"), página de erro de um proxy ou código interno (sem_espaco).
+  if (!text || /^\d{3}:/.test(text) || text.startsWith('<') || /^[a-z_]+$/.test(text)) {
+    text = HTTP_TEXT[res.status] ?? (res.status >= 500
+      ? `O Zóio teve um erro no Pi (${res.status}). Tente de novo; se continuar, veja o log no Pi: journalctl -u zoio -n 50`
+      : `O Zóio recusou o pedido (${res.status}).`);
+  }
+  return new Error(text);
+}
+
 async function api(path, opts = {}, retry = true) {
-  const res = await fetch(path, {
+  const res = await send(path, {
     ...opts,
     headers: opts.body ? { 'Content-Type': 'application/json' } : undefined,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
@@ -22,8 +58,12 @@ async function api(path, opts = {}, retry = true) {
     await ensureSession();
     return api(path, opts, false);
   }
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
-  return res.json();
+  if (!res.ok) throw await failure(res);
+  try {
+    return await res.json();
+  } catch {
+    throw new Error('Resposta inesperada do Pi. Recarregue o app.');
+  }
 }
 
 // ------------------------------------------------------------------ aparelho
@@ -1209,7 +1249,7 @@ function renderDiskWarn(disk) {
   box.hidden = !disk?.low;
   if (!disk?.low) return;
   box.replaceChildren(
-    `Cartão do Pi quase cheio: ${gb(disk.free ?? 0)} livres. Assim o Zóio não baixa gravações e a busca de pessoas espera. `,
+    `Cartão do Pi quase cheio: ${gb(disk.free ?? 0)} livres, e o Zóio deixa pelo menos ${gb(disk.reserve)} sobrando. Até liberar espaço, o app não abre gravações e a busca de pessoas espera. `,
     isAdmin() ? 'Apague buscas antigas na aba Pessoas ou ' : '',
     el('a', { href: DISK_GUIDE, target: '_blank', rel: 'noopener' }, isAdmin() ? 'libere espaço no Pi' : 'Veja como liberar espaço no Pi'),
     '.');
@@ -1217,7 +1257,8 @@ function renderDiskWarn(disk) {
 
 // ------------------------------------------------------------------ pessoas nas gravações
 
-const ppl = { scan: null, pc: null, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
+// pi: o Pi também analisa buscas (desligado por padrão: só o PC de casa analisa; o Pi guarda o resultado)
+const ppl = { scan: null, pc: null, pi: false, offset: 0, timer: 0, personTimer: 0, total: -1, people: [], sheetPassage: null };
 const isAdmin = () => Boolean(state.config?.device?.admin);
 const RUNNING = new Set(['na fila', 'rodando', 'cancelando']);
 const STUCK_AFTER = 180; // segundos sem avançar (o Pi conta): a busca parece parada
@@ -1235,6 +1276,7 @@ function dur(s) {
   if (m < 60) return s % 60 ? `${m} min ${pad(s % 60)} s` : `${m} min`;
   return `${Math.floor(m / 60)}h${pad(m % 60)}`;
 }
+const sentence = (text) => `${text.charAt(0).toUpperCase()}${text.slice(1)}${/[.!?]$/.test(text) ? '' : '.'}`;
 function period(begin, end) {
   return begin.slice(0, 10) === end.slice(0, 10) ? `${dayMonth(begin)}, ${begin.slice(11, 16)} às ${end.slice(11, 16)}` : `${shortWhen(begin)} a ${shortWhen(end)}`;
 }
@@ -1276,7 +1318,7 @@ function scanFormValues() {
   const cameras = [...document.querySelectorAll('#ppl-cams input:checked')].map((i) => Number(i.value));
   const begin = $('#ppl-begin').value;
   const end = $('#ppl-end').value;
-  return { cameras, begin, end, min_stay: Number($('#ppl-min').value), runner: $('#ppl-runner').value };
+  return { cameras, begin, end, min_stay: Number($('#ppl-min').value), runner: ppl.pi ? $('#ppl-runner').value : 'pc' };
 }
 
 function updateEstimate() {
@@ -1294,7 +1336,7 @@ async function createScan(e) {
   const v = scanFormValues();
   if (!v.cameras.length) { toast('Escolha pelo menos uma câmera.'); return; }
   store.set('pplCams', v.cameras);
-  store.set('pplRunner', v.runner);
+  if (ppl.pi) store.set('pplRunner', v.runner);
   try {
     const scan = await api('/api/pessoas/buscas', { method: 'POST', body: { ...v, begin: v.begin.replace('T', ' '), end: v.end.replace('T', ' ') } });
     location.hash = `#pessoas/busca/${scan.id}`;
@@ -1303,12 +1345,19 @@ async function createScan(e) {
   }
 }
 
-function renderWorker(w) {
+// Avisos do serviço do Pi (zoio-pessoas). Com a análise só no PC (o padrão), ele só lê as fotos
+// de "Procurar por foto": aí só avisa se houver foto esperando por ele.
+function renderWorker(w, photosWaiting) {
   const box = $('#ppl-worker');
   let text = '';
-  if (!w.online) text = 'O serviço de análise do Pi (zoio-pessoas) não está rodando, então as buscas ficam na fila. Atualize o Zóio no Pi (sudo ./deploy/install.sh) ou veja o que houve com: sudo systemctl status zoio-pessoas';
-  else if (w.error) text = `Serviço de análise com problema: ${w.error}`;
-  else if (!w.faces) text = 'Sem o modelo de rostos no Pi: as buscas acham as pessoas, mas não reconhecem rostos. Rode o instalador de novo (sudo ./deploy/install.sh).';
+  if (ppl.pi) {
+    if (!w.online) text = 'O serviço de análise do Pi (zoio-pessoas) não está rodando, então as buscas do Pi ficam na fila. Atualize o Zóio no Pi (sudo ./deploy/install.sh) ou veja o que houve com: sudo systemctl status zoio-pessoas';
+    else if (w.error) text = `Serviço de análise do Pi com problema: ${w.error}`;
+    else if (!w.faces) text = 'Sem o modelo de rostos no Pi: as buscas do Pi acham as pessoas, mas não reconhecem rostos. Rode o instalador de novo (sudo ./deploy/install.sh).';
+  } else if (photosWaiting) {
+    if (!w.online) text = 'O serviço do Pi que lê as fotos (zoio-pessoas) não está rodando, então as fotos enviadas esperam. Veja o que houve com: sudo systemctl status zoio-pessoas';
+    else if (w.error) text = `O Pi não conseguiu ler as fotos: ${w.error}`;
+  }
   box.textContent = text;
   box.hidden = !text;
 }
@@ -1322,15 +1371,37 @@ function renderPcState() {
   const pc = ppl.pc ?? {};
   const out = $('#ppl-pc-state');
   const guide = el('a', { href: PC_GUIDE, target: '_blank', rel: 'noopener' }, 'como instalar no PC');
-  if ($('#ppl-runner').value !== 'pc') {
+  $('#ppl-runner-field').hidden = !ppl.pi; // só o PC analisa: não há o que escolher
+  $('#ppl-pi').checked = ppl.pi;
+  const lead = ppl.pi ? 'O PC de casa' : 'A análise roda no PC de casa, que';
+  if (ppl.pi && $('#ppl-runner').value !== 'pc') {
     out.replaceChildren('O Pi 3 analisa perto de 1 hora de gravação por hora. Para muitas horas, use o PC de casa.');
   } else if (pc.online) {
-    out.replaceChildren(`PC de casa conectado (${[pc.system, pc.threads ? `${pc.threads} núcleos` : null].filter(Boolean).join(', ')})${pc.faces === false ? ', sem o modelo de rostos' : ''}.`);
+    const what = [pc.system, pc.threads ? `${pc.threads} núcleos` : null].filter(Boolean).join(', ');
+    out.replaceChildren(`${lead} está conectado (${what})${pc.faces === false ? ', sem o modelo de rostos' : ''}.`);
   } else if (pc.at) {
-    out.replaceChildren(`O PC de casa está desligado (visto às ${timeOf(pc.at)}). A busca espera na fila até você abrir o Zóio no PC.`);
+    out.replaceChildren(`${lead} está desligado (visto às ${timeOf(pc.at)}). A busca espera na fila até você abrir o Zóio no PC.`);
   } else {
-    out.replaceChildren('O PC de casa ainda não foi ligado ao Zóio: veja ', guide, '. Até lá, a busca espera na fila.');
+    out.replaceChildren(`${lead} ainda não foi ligado ao Zóio: veja `, guide, '. Até lá, a busca espera na fila.');
   }
+}
+
+// "Deixar o Pi analisar também": desligado (o padrão), todas as buscas vão para o PC de casa.
+async function setPiAnalysis(e) {
+  const on = e.target.checked;
+  if (on && !confirm('Deixar o Pi analisar também? O Pi 3 leva horas por busca e fica ocupado enquanto isso. Você escolhe onde analisar em cada busca.')) {
+    e.target.checked = false;
+    return;
+  }
+  try {
+    ppl.pi = (await api('/api/pessoas/ajustes', { method: 'POST', body: { pi: on } })).pi;
+    if (!ppl.pi) toast('Pronto: só o PC de casa analisa. Buscas que estavam com o Pi passam para o PC.', 5000);
+  } catch (err) {
+    e.target.checked = ppl.pi;
+    toast(err.message, 5000);
+  }
+  renderPcState();
+  loadPeopleHome();
 }
 
 async function loadPeopleHome() {
@@ -1342,11 +1413,12 @@ async function loadPeopleHome() {
     return;
   }
   ppl.pc = data.pc;
-  if (!store.get('pplRunner', null) && !new URLSearchParams(location.hash.split('?')[1] ?? '').get('onde')) {
+  ppl.pi = data.pi !== false; // (um Pi de antes da 0.8.3 não manda: lá o Pi sempre analisa)
+  if (ppl.pi && !store.get('pplRunner', null) && !new URLSearchParams(location.hash.split('?')[1] ?? '').get('onde')) {
     $('#ppl-runner').value = data.pc?.at ? 'pc' : 'pi'; // primeira vez: o PC, se ele já se apresentou
   }
   renderPcState();
-  renderWorker(data.worker);
+  renderWorker(data.worker, data.procuradas.some((p) => p.photos.some((f) => f.state === 'pendente')));
   ppl.people = data.procuradas;
   $('#ppl-scans').replaceChildren(...(data.buscas.length ? [el('li', { class: 'list-title' }, 'Buscas'), ...data.buscas.map(scanItem)] : []));
   renderPeopleList(data.procuradas);
@@ -1423,16 +1495,19 @@ function renderScanStatus(scan) {
   const running = RUNNING.has(scan.state);
   const pct = Math.round((scan.progress || 0) * 100);
   const onPc = scan.runner === 'pc';
+  const pcBusy = pcOn() && ppl.pc?.scan && ppl.pc.scan !== scan.id;
   const queued = onPc
-    ? (pcOn() ? 'Na fila do PC de casa. Começa em instantes.' : 'Na fila do PC de casa, que está desligado: começa quando você abrir o Zóio no PC.')
+    ? (pcOn() ? (pcBusy ? 'Na fila do PC de casa: começa quando ele terminar a busca atual.' : 'Na fila do PC de casa. Começa em instantes.') : 'Na fila do PC de casa, que está desligado: começa quando você abrir o Zóio no PC.')
     : 'Na fila do Pi. Começa quando a busca anterior terminar.';
+  const note = scan.error ? ` ${sentence(scan.error)}` : '';
   const head = {
     'na fila': queued,
     rodando: `Analisando no ${onPc ? 'PC' : 'Pi'}: ${pct}%${d.eta ? `, faltam ~${d.eta_text}` : ', calculando quanto falta…'}${onPc && !pcOn() ? ' (o PC parou de responder)' : ''}`,
-    cancelando: 'Parando…',
+    // (se quem está com a busca não confirmar em 2 min, o Zóio para por ele: veja release_stale)
+    cancelando: `Parando… ${onPc ? 'O PC termina de mandar ao Pi as pessoas que já achou.' : 'O Pi para no próximo trecho.'} Se não confirmar em 2 minutos, a busca para assim mesmo.`,
     pronta: scan.total ? `Pronta: ${scan.stayed} pessoa${scan.stayed === 1 ? '' : 's'} ${scan.stayed === 1 ? 'parou' : 'pararam'} na frente das câmeras, ${scan.total} apareceram no total.` : 'Pronta: ninguém apareceu nas câmeras nesse período.',
-    cancelada: `Parada antes do fim (${pct}%). O que foi achado até ali está abaixo.`,
-    erro: `Erro: ${scan.error ?? 'falha na busca'}`,
+    cancelada: `Parada antes do fim (${pct}%).${note} O que foi achado até ali está abaixo.`,
+    erro: `A busca não deu certo.${note || ' Falha na busca.'} Depois de corrigir, faça a busca de novo.`,
   }[scan.state] ?? scan.state;
   const rows = Object.entries(d.cameras ?? {}).map(([cam, c]) => {
     const parts = [CAM_STATE[c.state] ?? c.state];
@@ -1463,7 +1538,8 @@ function renderScanStatus(scan) {
   // Ritmo em horas de gravação: "MB/s" engana quando quem segura é a análise, não a rede.
   const tech = [fresh, d.pace ? `1 h de gravação a cada ${dur(3600 / d.pace)}` : null, d.detect_ms ? `${d.detect_ms} ms por quadro analisado` : null].filter(Boolean).join(' · ');
   const other = onPc ? 'pi' : 'pc';
-  const move = ['na fila', 'rodando'].includes(scan.state)
+  // Com a análise no Pi desligada, só dá para passar do Pi para o PC.
+  const move = ['na fila', 'rodando'].includes(scan.state) && (other === 'pc' || scan.pi !== false)
     ? el('div', { class: 'ppl-where' },
       el('button', { class: 'ghost small', type: 'button', onclick: () => moveScan(scan, other) }, other === 'pc' ? 'Passar para o PC de casa' : 'Passar para o Pi'),
       other === 'pc' && !pcOn() ? el('span', { class: 'muted small-print' }, 'O PC está desligado agora.') : null)
@@ -1732,12 +1808,12 @@ async function shrinkPhoto(file, max = 1600) {
 }
 
 async function uploadPhoto(id, blob, retry = true) {
-  const res = await fetch(`/api/pessoas/procuradas/${id}/fotos`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
+  const res = await send(`/api/pessoas/procuradas/${id}/fotos`, { method: 'POST', headers: { 'Content-Type': 'image/jpeg' }, body: blob });
   if (res.status === 401 && retry) {
     await ensureSession();
     return uploadPhoto(id, blob, false);
   }
-  if (!res.ok) throw new Error((await res.text()) || res.statusText);
+  if (!res.ok) throw await failure(res);
   return res.json();
 }
 
@@ -1806,6 +1882,7 @@ function setupPeople() {
   }
   $('#ppl-filter-cam').onchange = () => loadPassages(true);
   $('#ppl-runner').onchange = renderPcState;
+  $('#ppl-pi').onchange = setPiAnalysis;
   $('#ppl-order').onchange = () => loadPassages(true);
   $('#ppl-more').onclick = () => loadPassages(false);
   $('#ppl-photo-input').onchange = addPhotos;
@@ -1876,7 +1953,10 @@ async function init() {
     state.config = await api('/api/config');
     if (state.config.device) state.me = { required: true, device: state.config.device };
   } catch (err) {
-    document.body.innerHTML = `<p style="padding:24px">Não consegui falar com o Zóio: ${err.message}</p>`;
+    const p = document.createElement('p');
+    p.style.padding = '24px';
+    p.textContent = `Não consegui falar com o Zóio. ${err.message}`;
+    document.body.replaceChildren(p);
     return;
   }
   setCameras(state.config.cameras);

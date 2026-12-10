@@ -245,7 +245,7 @@ def manage_pessoas(cfg: config.Config, args) -> int:
     if action == "pc":
         from .pc import run_pc  # o PC de casa faz a análise e manda o resultado para o Pi
 
-        return run_pc(cfg)
+        return run_pc(cfg, verbose=args.verbose)
     if action == "worker":
         from .analise import run_worker  # numpy e ONNX só aqui: o servidor não carrega
 
@@ -268,18 +268,24 @@ def manage_pessoas(cfg: config.Config, args) -> int:
             if unknown:
                 print(f"Câmera desconhecida: {', '.join(map(str, unknown))}", file=sys.stderr)
                 return 2
-            scan = db.create_scan(cams, args.inicio, args.fim, args.minimo, by="Pi", runner="pc" if args.pc else "pi")
-            where = "do PC de casa" if args.pc else "do Pi"
+            # Sem --pc: onde o app manda (o PC de casa, a não ser que a análise no Pi esteja ligada)
+            scan = db.create_scan(cams, args.inicio, args.fim, args.minimo, by="Pi", runner="pc" if args.pc else None)
+            on_pc = scan["runner"] == "pc"
+            where = "do PC de casa" if on_pc else "do Pi"
             print(f"Busca {scan['id']} na fila {where}: câmeras {', '.join(map(str, scan['cameras']))}, de {scan['begin']} a {scan['end']} (fica quem parou {scan['min_stay']} s ou mais).")
-            if args.pc and not db.pc_status()["online"]:
-                print("Atenção: o PC de casa não está conectado. Abra o Zóio no PC (zoio pessoas pc); a busca espera por ele.", file=sys.stderr)
-            elif not args.pc and not worker["online"]:
+            if on_pc and not db.pc_status()["online"]:
+                print("Atenção: o PC de casa não está conectado. Abra o Zóio no PC (atalho \"Zoio no PC\"); a busca espera por ele.", file=sys.stderr)
+            elif not on_pc and not worker["online"]:
                 print("Atenção: o serviço zoio-pessoas não está rodando. Veja: sudo systemctl status zoio-pessoas", file=sys.stderr)
             print(f"Acompanhe com: sudo zoio pessoas estado {scan['id']}  (ou no app, aba Pessoas)")
             return 0
         if action == "estado":
+            db.release_stale()
+            pi_on = db.pi_enabled()
+            print("Onde analisar: " + ("no PC de casa e no Pi" if pi_on else "só no PC de casa (o Pi não analisa vídeo; para mudar: app › Pessoas)"))
             state = "rodando" if worker["online"] else "PARADO (sudo systemctl status zoio-pessoas)"
-            print(f"Serviço de análise: {state}" + (f", sem rostos (falta {', '.join(worker['missing'])})" if worker.get("missing") else ""))
+            role = "análise e fotos" if pi_on else "lê as fotos de Procurar por foto"
+            print(f"Serviço do Pi ({role}): {state}" + (f", sem rostos (falta {', '.join(worker['missing'])})" if worker.get("missing") else ""))
             pc = db.pc_status()
             if pc.get("at"):
                 seen = datetime.fromtimestamp(pc["at"]).strftime("%d/%m %H:%M")
@@ -367,7 +373,7 @@ def main() -> None:
     pe.add_argument("--fim", help='com \'buscar\': fim ("AAAA-MM-DD HH:MM")')
     pe.add_argument("--minimo", type=int, default=15, help="com 'buscar': segundos parado para contar como 'ficou' (padrão 15)")
     pe.add_argument("--todas", action="store_true", help="com 'resultado': mostra também quem só passou")
-    pe.add_argument("--pc", action="store_true", help="com 'buscar': analisa no PC de casa (zoio pessoas pc), não no Pi")
+    pe.add_argument("--pc", action="store_true", help="com 'buscar': analisa no PC de casa (o padrão, a não ser que a análise no Pi esteja ligada no app)")
     args = parser.parse_args()
 
     if args.cmd == "portao" and args.acao == "chave":  # não precisa da configuração
@@ -375,8 +381,8 @@ def main() -> None:
         print("Use a mesma chave em ZOIO_GATE_KEY (/etc/zoio/zoio.env) e em api_key (secrets da placa).", file=sys.stderr)
         return
 
-    if args.cmd == "pessoas" and args.acao == "pc":  # numa janela do PC: só a hora e a mensagem
-        logging.basicConfig(level=logging.DEBUG if args.verbose else logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
+    if args.cmd == "pessoas" and args.acao == "pc":
+        pass  # numa janela do PC: só a hora e o recado; o detalhe vai para um arquivo (pc.setup_logging)
     else:
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiohttp.access").setLevel(logging.WARNING)

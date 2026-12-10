@@ -21,7 +21,7 @@ pytest.importorskip("PIL")
 from fake_dvr import FakeDVR, wrap_timed  # noqa: E402
 from zoio import analise, disco  # noqa: E402
 from zoio.analise import Detection, Spool, Tracker, Worker, clip_ranges  # noqa: E402
-from zoio.pessoas import DONE, PHOTO_NO_FACE, PHOTO_READY, QUEUED, RUNNING  # noqa: E402
+from zoio.pessoas import CANCELLED, CANCELLING, DONE, PHOTO_NO_FACE, PHOTO_READY, QUEUED, RUNNING  # noqa: E402
 from zoio.xmstream import Frame  # noqa: E402
 
 START = datetime(2026, 12, 8, 14, 0, 0)
@@ -142,6 +142,13 @@ class FakeModels:
         return {"face": FakeFace(), "faces": 1, "appearance": np.ones(88, np.float32) / np.sqrt(88)}
 
 
+def pi_worker(cfg, models=None) -> Worker:
+    """O serviço do Pi com a análise no Pi ligada (o padrão é só o PC de casa analisar)."""
+    worker = Worker(cfg, models=models or FakeModels())
+    worker.db.set_pi_enabled(True)
+    return worker
+
+
 @pytest.fixture(scope="module")
 def box_video(tmp_path_factory) -> bytes:
     """40 s, 15 quadros/s, quadro I a cada 2 s; um retângulo branco dos 6 aos 30 s."""
@@ -166,7 +173,7 @@ async def test_scan_finds_who_stayed_and_cuts_the_video(box_video, make_cfg, tim
     dvr = await FakeDVR(files=files, recording=rec).start()
     try:
         cfg = make_cfg(dvr.port)
-        worker = Worker(cfg, models=FakeModels())
+        worker = pi_worker(cfg)
         scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
         await worker.run_scan(worker.db.scan(scan["id"]))
     finally:
@@ -195,7 +202,7 @@ async def test_scan_finds_who_stayed_and_cuts_the_video(box_video, make_cfg, tim
 async def test_scan_without_recordings_and_dvr_down(make_cfg):
     dvr = await FakeDVR(files=[]).start()
     try:
-        worker = Worker(make_cfg(dvr.port), models=FakeModels())
+        worker = pi_worker(make_cfg(dvr.port))
         scan = worker.db.create_scan([1], "2026-12-08 14:00", "2026-12-08 15:00", 15)
         await worker.run_scan(worker.db.scan(scan["id"]))
     finally:
@@ -204,11 +211,12 @@ async def test_scan_without_recordings_and_dvr_down(make_cfg):
     assert scan["state"] == DONE and scan["total"] == 0
     assert scan["detail"]["cameras"]["1"]["errors"] == ["nenhuma gravação nesse período"]
 
-    worker = Worker(make_cfg(1), models=FakeModels())  # porta fechada: DVR fora do ar
+    worker = pi_worker(make_cfg(1))  # porta fechada: DVR fora do ar
     scan = worker.db.create_scan([1], "2026-12-08 14:00", "2026-12-08 15:00", 15)
     await worker.run_scan(worker.db.scan(scan["id"]))
     scan = worker.db.scan(scan["id"])
-    assert scan["state"] == "erro" and "câmera 1" in scan["error"]
+    assert scan["state"] == "erro" and scan["error"].startswith("câmera 1: o DVR recusou a conexão em 127.0.0.1:1")
+    assert "DVR_HOST" in scan["error"] and "Errno" not in scan["error"]
 
 
 Usage = namedtuple("Usage", "total used free")
@@ -261,7 +269,7 @@ async def test_stalled_scan_is_restarted_and_a_point_that_hangs_twice_is_skipped
     models = HangingModels()
     try:
         cfg = make_cfg(dvr.port)
-        worker = Worker(cfg, models=models)
+        worker = pi_worker(cfg, models)
         scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
         task = asyncio.create_task(worker.run_scan(worker.db.scan(scan["id"])))
         assert await asyncio.get_running_loop().run_in_executor(None, gone.wait, 20)
@@ -315,7 +323,7 @@ async def test_scan_waits_for_free_space_and_then_continues(box_video, make_cfg,
         cached = cfg.data_dir / "clips" / f"{'0' * 16}.mp4"  # gravação aberta no app: é só cache
         cached.parent.mkdir(parents=True)
         cached.write_bytes(b"x")
-        worker = Worker(cfg, models=FakeModels())
+        worker = pi_worker(cfg)
         scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
         task = asyncio.create_task(worker.run_scan(worker.db.scan(scan["id"])))
         deadline = time.monotonic() + 10
@@ -355,7 +363,7 @@ async def test_disk_full_in_the_middle_of_a_file_is_not_a_failure(box_video, mak
     rec = wrap_timed(box_video, START)
     dvr = await FakeDVR(files=box_files(rec, "2026-12-08 14:00:00"), recording=rec).start()
     try:
-        worker = Worker(make_cfg(dvr.port), models=FakeModels())
+        worker = pi_worker(make_cfg(dvr.port))
         scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
         await worker.run_scan(worker.db.scan(scan["id"]))
     finally:
@@ -374,7 +382,7 @@ async def test_disk_full_in_the_middle_of_a_file_is_not_a_failure(box_video, mak
 
 async def test_disk_full_for_the_database_puts_the_scan_back_in_line(make_cfg, monkeypatch):
     # Cheio até para o banco: a busca não vira "erro"; volta para a fila quando o serviço retoma.
-    worker = Worker(make_cfg(1), models=FakeModels())
+    worker = pi_worker(make_cfg(1))
     scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
 
     async def full(self):
@@ -416,10 +424,11 @@ def test_stall_on_the_pc_writes_the_details_to_a_file(make_cfg, monkeypatch):
 
 def test_time_left_counts_only_what_was_analyzed_this_time(make_cfg):
     # Retomada às 14:30 de uma busca de 1 hora: o ritmo é o desta vez, não o de antes de parar.
-    worker = Worker(make_cfg(1), models=FakeModels())
+    worker = pi_worker(make_cfg(1))
     scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
     detail = {"cameras": {"2": {"state": "analisando", "until": "2026-12-08 14:30:00", "people": 3, "stayed": 1}}}
     worker.db.update_scan(scan["id"], detail=detail)
+    assert worker.db.claim_scan(scan["id"], "pi")
     job = analise.Scan(worker, worker.db.scan(scan["id"]))
     prog = job.cams[2]
     prog.ranges, prog.state = [(analise.to_ts(START), analise.to_ts(START) + 3600)], "analisando"
@@ -439,7 +448,7 @@ async def test_resumed_scan_lists_the_whole_period(box_video, make_cfg):
     files = box_files(rec, "2026-12-08 14:00:00", "2026-12-08 15:30:00")
     dvr = await FakeDVR(files=files, recording=rec).start()
     try:
-        worker = Worker(make_cfg(dvr.port), models=FakeModels())
+        worker = pi_worker(make_cfg(dvr.port))
         scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:31", 15)
         worker.db.update_scan(scan["id"], detail={"cameras": {"2": {"state": "analisando", "until": "2026-12-08 15:30:10", "people": 1, "stayed": 1}}})
         await worker.run_scan(worker.db.scan(scan["id"]))
@@ -463,6 +472,100 @@ async def test_photos_are_analyzed(make_cfg):
     assert "sface" in worker.db.photo(bad["id"])["error"]  # sem o modelo, explica o motivo
     rows = worker.db.db.execute("SELECT COUNT(*) FROM rostos WHERE foto_id = ?", (ok["id"],)).fetchone()[0]
     assert rows == 1
+
+
+async def test_pi_loads_the_models_only_when_needed(make_cfg, monkeypatch):
+    # Com a análise só no PC (o padrão), o Pi não pega busca e só carrega os modelos para
+    # ler uma foto; sem uso, eles saem da memória (o Pi 3 tem 1 GB).
+    made = []
+
+    class Counting(FakeModels):
+        def __init__(self, threads):
+            made.append(threads)
+
+    monkeypatch.setattr(analise, "Models", Counting)
+    cfg = make_cfg(1)
+    worker = Worker(cfg)
+    worker.heartbeat()
+    status = worker.db.worker_status()
+    assert status["loaded"] is False and status["ok"] and "yolo26n.onnx" not in status["missing"] and not made
+    worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 15:00", 15)
+    assert worker.db.next_scan("pi") is None  # vai para o PC
+    person = worker.db.create_person("Carteiro")
+    photo = worker.db.add_photo(person["id"], b"\xff\xd8\xff foto")
+    photos = asyncio.create_task(worker._photos())
+    deadline = time.monotonic() + 10
+    while worker.db.photo(photo["id"])["state"] != PHOTO_READY:
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.05)
+    photos.cancel()
+    assert made == [cfg.pessoas_threads] and worker.models is not None
+    worker.maybe_unload()
+    assert worker.models is not None  # usado agora há pouco
+    monkeypatch.setattr(analise, "MODEL_IDLE", 0.0)
+    worker.db.set_pi_enabled(True)
+    worker.maybe_unload()
+    assert worker.models is not None  # o Pi analisa buscas: ficam carregados
+    worker.db.set_pi_enabled(False)
+    worker.maybe_unload()
+    assert worker.models is None
+    worker.heartbeat()
+    assert worker.db.worker_status()["loaded"] is False
+
+
+async def test_models_that_do_not_load_show_up_and_are_retried_later(make_cfg, monkeypatch):
+    def broken(threads):
+        raise FileNotFoundError("modelo yolo26n.onnx não encontrado (reinstale o Zóio)")
+
+    monkeypatch.setattr(analise, "Models", broken)
+    worker = Worker(make_cfg(1))
+    assert await worker.ensure_models() is False
+    worker.heartbeat()
+    status = worker.db.worker_status()
+    assert status["ok"] is False and "yolo26n.onnx" in status["error"]
+    monkeypatch.setattr(analise, "Models", lambda threads: FakeModels())
+    assert await worker.ensure_models() is False  # espera LOAD_RETRY antes de tentar de novo
+    monkeypatch.setattr(analise, "LOAD_RETRY", 0.0)
+    assert await worker.ensure_models() is True and worker.error is None
+
+
+async def test_scan_taken_from_the_pi_stops_without_writing(box_video, make_cfg, monkeypatch):
+    # Mandaram parar, o Pi não confirmou a tempo e o app parou por ele: quando o Pi volta,
+    # não escreve mais nada na busca (nem andamento, nem pessoas, nem "pronta").
+    from zoio import pessoas as pp
+
+    monkeypatch.setattr(analise, "PROGRESS_EVERY", 0.0)
+
+    class SlowModels(FakeModels):
+        class people:  # noqa: N801
+            @staticmethod
+            def detect(rgb, min_score=0.3):
+                time.sleep(0.1)
+                return FakeModels.people.detect(rgb, min_score)
+
+    rec = wrap_timed(box_video, START)
+    dvr = await FakeDVR(files=box_files(rec, "2026-12-08 14:00:00"), recording=rec).start()
+    try:
+        worker = pi_worker(make_cfg(dvr.port), SlowModels())
+        worker.heartbeat()  # (no ar: parar espera ele confirmar)
+        scan = worker.db.create_scan([2], "2026-12-08 14:00", "2026-12-08 14:00:40", 15)
+        task = asyncio.create_task(worker.run_scan(worker.db.scan(scan["id"])))
+        deadline = time.monotonic() + 20
+        while (worker.db.scan(scan["id"])["detail"].get("cameras", {}).get("2", {}).get("until") or "") < "2026-12-08 14:00:02":
+            assert time.monotonic() < deadline and not task.done()
+            await asyncio.sleep(0.02)
+        # o app mandou parar há muito tempo e o Pi não confirmou: o app para por ele
+        monkeypatch.setattr(pp, "ASK_LIMIT", 0.0)
+        worker.db.db.execute("UPDATE buscas SET state = ?, asked_at = 1 WHERE id = ?", (CANCELLING, scan["id"]))
+        worker.db.db.commit()
+        worker.db.release_stale()
+        stopped = worker.db.scan(scan["id"])
+        assert stopped["state"] == CANCELLED
+        await asyncio.wait_for(task, 20)
+    finally:
+        await dvr.stop()
+    final = worker.db.scan(scan["id"])
+    assert final["state"] == CANCELLED and final["detail"] == stopped["detail"] and final["total"] == 0
 
 
 def test_only_one_worker_at_a_time(make_cfg):
