@@ -23,6 +23,8 @@ A análise roda no Raspberry Pi, num serviço separado (`zoio-pessoas`) com prio
 1. Abra a aba **Pessoas**.
 2. Em **Procurar pessoas nas gravações**, marque as câmeras que mostram o lugar, escolha o **começo** e o **fim** (na hora do DVR), quanto tempo alguém precisa ficar para contar como parado (padrão 15 segundos) e **onde analisar**: no PC de casa (rápido, [precisa instalar](#analisar-no-pc-de-casa)) ou no Pi (lento).
 3. Toque em **Procurar**. A busca vai para a fila e começa a baixar as gravações do DVR. Pode fechar o app: o resultado vai aparecendo sozinho, e a previsão de quanto falta aparece depois de alguns minutos. Uma busca na fila ou rodando pode mudar de lugar no meio (**Passar para o PC de casa** ou **Passar para o Pi**, na tela da busca): quem estava com ela para, e o outro continua dali.
+
+   Para saber se a busca está andando, veja o **atualizado há** embaixo das câmeras e o "vídeo das HH:MM" de cada câmera, que avança enquanto ela analisa. Depois de 3 minutos sem avançar, o app avisa **Sem avançar há...**. Se chegar a 15 minutos, quem está analisando (o Pi ou o PC) recomeça sozinho e continua de onde parou; se travar duas vezes no mesmo ponto do vídeo, pula 1 minuto dali e avisa no andamento da câmera.
 4. Na tela da busca:
    - a **linha do tempo** mostra cada passagem por câmera (as mais fortes são de quem parou);
    - **Pararam** mostra só quem ficou o tempo mínimo; **Todas** mostra também quem só passou; **Com rosto**, só as passagens em que deu para ver um rosto;
@@ -113,7 +115,7 @@ Os dados do PC (a chave dele no Zóio e o modelo de rostos) ficam na pasta `dado
 sudo zoio pessoas testar      # carrega os modelos e mede a velocidade no Pi
 sudo zoio pessoas buscar --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"
 sudo zoio pessoas buscar --pc --cameras 2,7 --inicio "2026-12-08 11:40" --fim "2026-12-08 21:00"  # no PC de casa
-sudo zoio pessoas estado      # andamento das últimas buscas e se o PC está ligado (ou: estado 3)
+sudo zoio pessoas estado      # andamento das últimas buscas, há quanto tempo cada uma não avança e se o PC está ligado (ou: estado 3)
 sudo zoio pessoas resultado 3 # quem parou na busca 3 (--todas: também quem só passou)
 sudo zoio pessoas parar 3     # cancela a busca 3
 ```
@@ -168,6 +170,8 @@ DVR ──DVRIP──► zoio-pessoas ──► SQLite (/var/lib/zoio/zoio.db) �
 
 O servidor principal (`zoio`) não carrega nada disso: ele só lê e escreve as tabelas da busca no SQLite e serve as imagens. O serviço `zoio-pessoas` pega a próxima busca da fila do Pi, escreve o andamento a cada 2 s e avisa que está vivo a cada 15 s. Se o Pi reiniciar no meio, a busca interrompida volta para a fila e continua de onde parou.
 
+**Vigia.** O andamento só é escrito quando algo anda (chegou vídeo do DVR, um quadro foi analisado, começou outra tentativa de download), e o Pi anota a hora de cada um (`moved_at`); a API devolve `idle`, os segundos desde o último. Dentro do programa, uma linha de execução à parte confere isso a cada 30 s: com 15 minutos sem nada andar, ela escreve no log onde cada parte do programa estava (no PC, em `C:\zoio-pc\dados\travou.txt`) e fecha o programa com o código 75. O systemd (no Pi) ou o atalho (no PC) abre de novo, e a busca continua de 10 s antes do último ponto analisado. Fechar o programa é o único jeito de soltar uma parte travada fora do Python, como um decodificador. O ponto em que travou fica em `travou.json`, ao lado dos dados: se travar de novo no mesmo ponto, quem retomar pula 1 minuto dali.
+
 **No PC** (`server/zoio/pc.py`), a mesma análise roda com um "banco" de mentira que, em vez de gravar no SQLite, conversa com o Pi pelos pedidos `/api/pessoas/pc/...`:
 
 - cada busca tem um lugar (`runner`: `pi` ou `pc`). O Pi só pega as dele; o PC pede a próxima das dele a cada 10 s e recebe com ela um **contrato** (um código aleatório) que vai em todo pedido sobre ela. Se a busca for tirada do PC (passada para o Pi ou parada com o PC desligado), o contrato muda e os pedidos atrasados do PC recebem 409;
@@ -185,7 +189,7 @@ Os modelos, de onde vieram e as licenças estão em [server/zoio/modelos/LEIA-ME
 | `GET /api/pessoas` | buscas, pessoas cadastradas, situação do serviço do Pi e do PC de casa |
 | `POST /api/pessoas/buscas` | nova busca: `{cameras, begin, end, min_stay, runner}` (`runner`: `pi`, o padrão, ou `pc`) |
 | `POST /api/pessoas/buscas/{id}/onde` | passa a busca para o PC ou para o Pi: `{runner}` |
-| `GET /api/pessoas/buscas/{id}` · `/linha` · `/passagens` | andamento, linha do tempo e lista (`filtro`, `ordem`, `camera`, `limit`, `offset`) |
+| `GET /api/pessoas/buscas/{id}` · `/linha` · `/passagens` | andamento (com `idle`: segundos sem avançar, e `worker_online`), linha do tempo e lista (`filtro`, `ordem`, `camera`, `limit`, `offset`) |
 | `POST /api/pessoas/buscas/{id}/parar` · `/apagar` | cancela ou apaga a busca e os arquivos dela |
 | `GET /api/pessoas/passagens/{id}` · `/video.mp4` · `/{recorte,quadro,rosto}.jpg` · `/parecidos` | uma passagem, o vídeo, as imagens e as parecidas |
 | `POST /api/pessoas/passagens/{id}/procurada` | "Quem é?": cria a pessoa ou junta a uma existente |
@@ -233,6 +237,7 @@ Apagar uma busca no app apaga as fotos, os rostos e os vídeos dela. Apagar uma 
 | Câmera com "nenhuma gravação nesse período" | O DVR não gravou ali nesse horário (gravação só por movimento, HD cheio que já apagou, câmera desligada). Confira na aba Gravações. |
 | Erros de download numa câmera | O Wi-Fi do Pi caiu ou o DVR recusou. A busca tenta de novo e segue para o próximo arquivo; o erro aparece no andamento. Rode a busca de novo só naquele horário. |
 | Busca muito lenta no Pi | Normal no Pi 3: a análise é o gargalo. Use o [PC de casa](#analisar-no-pc-de-casa) (dá para passar a busca que está rodando). |
+| "Sem avançar há..." na busca | Nada andou nesse tempo. Com 15 minutos, a análise recomeça sozinha de onde parou. Para ver o motivo: `journalctl -u zoio-pessoas -n 80` no Pi (procure "travou"), ou o `C:\zoio-pc\dados\travou.txt` no PC. |
 | Busca muito lenta no PC | Aí o gargalo é o download do DVR. Veja o "download" na janela do PC; o cabo de rede no PC e no DVR ajuda. |
 | "PC de casa desligado" no app | Abra o atalho **Zoio no PC**. A busca espera na fila; ou toque em **Passar para o Pi**. |
 | A janela do PC diz "Sem contato com o Zóio" | O Tailscale do PC está desligado ou em outra conta. Abra o endereço do app no navegador do PC para conferir. |

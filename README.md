@@ -365,7 +365,7 @@ O atalho `sudo zoio` roda os comandos como o usuário do serviço:
 | `sudo zoio portao acionar garagem_N` | Um pulso na botoeira da garagem |
 | `sudo zoio portao radio [--segundos N]` | Mostra os códigos de 433 MHz que a placa escuta |
 | `sudo zoio pessoas buscar --cameras 2,7 --inicio "AAAA-MM-DD HH:MM" --fim "..."` | Procura pessoas num período (`--minimo N`: segundos para contar como "parou"; `--pc`: analisa no PC de casa) |
-| `sudo zoio pessoas estado [N]` | Andamento das buscas e se o PC de casa está ligado |
+| `sudo zoio pessoas estado [N]` | Andamento das buscas, há quanto tempo cada uma não avança e se o PC de casa está ligado |
 | `sudo zoio pessoas resultado N [--todas]` | Quem parou (ou todo mundo) na busca N |
 | `sudo zoio pessoas parar N` | Cancela a busca N |
 | `sudo zoio pessoas testar` | Carrega os modelos e mede a velocidade no Pi |
@@ -405,6 +405,7 @@ O app nos aparelhos se atualiza sozinho na próxima vez que for aberto. A versã
 | Voz baixa ou estourada | Ajuste `ganho_microfone` no topo do `porteiro.yaml` e grave de novo. |
 | Busca de pessoas parada na fila | Na fila do Pi: o serviço `zoio-pessoas` não está rodando (`sudo systemctl status zoio-pessoas`). Na fila do PC: abra o atalho **Zoio no PC**. Mais em [docs/pessoas.md](docs/pessoas.md#problemas-comuns). |
 | Busca de pessoas lenta demais | No Pi 3 é normal. Passe a busca para o PC de casa (botão na tela da busca). |
+| Busca de pessoas "Sem avançar há..." | Nada andou nesse tempo. Com 15 minutos parada, a análise recomeça sozinha de onde parou (no Pi pelo systemd, no PC pelo atalho). O motivo fica em `journalctl -u zoio-pessoas -n 80`. |
 
 ## Segurança
 
@@ -426,7 +427,7 @@ pip install -e '.[test,pessoas]'
 pytest
 ```
 
-Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API) e o modo PC (o programa do PC contra um Pi de verdade em HTTP, a busca passando do Pi para o PC no meio, contrato, permissões do aparelho do PC e o vídeo sem ffmpeg). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
+Os testes não precisam de nada de verdade: usam um DVR simulado que fala DVRIP (`tests/fake_dvr.py`), uma placa ESPHome simulada (`tests/fake_esphome.py`), o lado da placa na conversa por UDP (`tests/fake_intercom.py`) e um go2rtc simulado. Eles cobrem login, busca paginada, download e conversão para MP4 (conferida com o ffprobe), alarmes, Web Push, controle de acesso, o proxy do ao vivo, a aprovação de aparelhos a portaria inteira (criptografia da API do ESPHome, sensores, campainhas, regras das garagens, permissões, assinatura a cada comando, reconexão, conversa, registro e foto) e a busca de pessoas (horário dos quadros, download com fila limitada, acompanhamento, rolo de vídeo, uma busca inteira contra o DVR simulado com o vídeo recortado, fotos, comparação de rostos e roupa e a API) e o modo PC (o programa do PC contra um Pi de verdade em HTTP, a busca passando do Pi para o PC no meio, o vigia que recomeça uma análise travada, contrato, permissões do aparelho do PC e o vídeo sem ffmpeg). Sem o extra `pessoas`, os testes dos modelos de verdade são pulados.
 
 No GitHub rodam dois fluxos: [`testes`](.github/workflows/testes.yml) (pytest no Python 3.10 e 3.12, mais a sintaxe do instalador) e [`firmware`](.github/workflows/firmware.yml) (compila o firmware do porteiro nas variantes com fio e com rádio).
 

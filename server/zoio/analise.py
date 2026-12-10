@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import faulthandler
 import json
 import logging
+import os
 import shutil
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -64,6 +67,15 @@ KEYFRAME_QUEUE = 6
 DOWNLOAD_CHUNKS = 32
 PROGRESS_EVERY = 2.0
 HEARTBEAT_EVERY = 15.0
+# Vigia: sem baixar nem analisar nada nesse tempo, a análise travou num ponto de onde
+# não volta sozinha (um decodificador, a rede). Só recomeçar o programa solta isso: no
+# Pi o systemd abre de novo, no PC o atalho. A busca continua de onde parou.
+STALL_LIMIT = 15 * 60.0
+STALL_CHECK = 30.0
+STALL_EXIT = 75
+STALL_SKIP = 60.0  # travou duas vezes no mesmo ponto: pula esse tanto de vídeo
+STALL_FILE = "travou.json"
+_exit = os._exit  # os testes trocam
 
 EPOCH = datetime(1970, 1, 1)
 
@@ -588,10 +600,14 @@ class CameraProgress:
         self.people = 0
         self.stayed = 0
         self.errors: list[str] = []
+        self.fixed: float | None = None  # câmera que ficou pronta antes de a busca ser retomada
+        self.base = 0.0  # vídeo já analisado antes desta vez (busca retomada): fica fora do ritmo
 
     @property
     def seconds(self) -> float:
         """Vídeo a analisar. Antes de listar as gravações, o período inteiro."""
+        if self.fixed is not None:
+            return self.fixed
         return sum(b - a for a, b in self.ranges) if self.ranges or self.state not in ("na fila", "listando") else self.window
 
     @property
@@ -630,20 +646,75 @@ class Scan:
                 p.until = parse(prev["until"]) if prev.get("until") else None
                 p.people, p.stayed = prev.get("people", 0), prev.get("stayed", 0)
                 p.errors = prev.get("errors", [])
+                if p.state in ("pronta", "erro"):
+                    p.fixed = p.base = float(prev.get("seconds") or 0)
             self.cams[c] = p
         self.runner = scan.get("runner") or "pi"
         self.cancelled = False
         self.handoff = False  # a busca mudou de lugar (Pi ↔ PC): para aqui e volta para a fila
         self.started = time.monotonic()
+        self.moved = self.started  # última vez que baixou ou analisou algo (para o vigia)
+        self.current: int | None = None  # câmera em andamento
         self.downloaded = 0
         self.last_write = 0.0
         self.stats = Stats()
         self.dir = self.db.scan_dir(self.id)
+        self._skip_stall()
 
     def connection(self) -> dvrip.Connection:
         return dvrip.Connection(self.cfg.dvr_host, self.cfg.dvr_port, self.cfg.dvr_user, self.cfg.dvr_pass, timeout=15)
 
     async def run(self) -> None:
+        stop = threading.Event()
+        threading.Thread(target=self._watch, args=(stop,), name="vigia", daemon=True).start()
+        try:
+            await self._run()
+        finally:
+            stop.set()
+        _forget_stall(self.cfg.data_dir / STALL_FILE, self.id)
+
+    def _watch(self, stop: threading.Event) -> None:
+        """Linha de execução à parte: percebe a busca parada mesmo se o resto travar."""
+        while not stop.wait(STALL_CHECK):
+            idle = time.monotonic() - self.moved
+            if idle >= STALL_LIMIT:
+                self.stalled(idle)
+                return
+
+    def stalled(self, idle: float) -> None:
+        cam = self.current
+        prog = self.cams.get(cam) if cam is not None else None
+        until = prog.until if prog else None
+        where = "antes de começar" if cam is None else f"câmera {cam}" + (f", vídeo das {fmt(until)[11:19]}" if until else "")
+        log.error("busca %d travou: nada mudou em %d min (%s). Recomeçando o programa para continuar de onde parou.", self.id, idle // 60, where)
+        try:
+            _remember_stall(self.cfg.data_dir / STALL_FILE, self.id, cam, until)
+        except Exception as exc:
+            log.warning("não consegui anotar onde travou: %s", exc)
+        try:  # onde cada linha de execução estava: é isso que mostra a causa
+            if self.cfg.pessoas_server:  # no PC, num arquivo: a janela fica só com o recado
+                with open(self.cfg.data_dir / "travou.txt", "w", encoding="utf-8") as fh:
+                    faulthandler.dump_traceback(fh, all_threads=True)
+            else:  # no Pi, no log do serviço (journalctl -u zoio-pessoas)
+                faulthandler.dump_traceback(all_threads=True)
+        except Exception:
+            pass
+        _exit(STALL_EXIT)
+
+    def _skip_stall(self) -> None:
+        """Travou duas vezes no mesmo ponto do vídeo: pula um minuto dali para a busca andar."""
+        mark = _read_json(self.cfg.data_dir / STALL_FILE)
+        cam, until, count = mark.get("camera"), mark.get("until"), mark.get("count")
+        if mark.get("scan") != self.id or not isinstance(cam, int) or not isinstance(until, (int, float)) or not isinstance(count, int) or count < 2:
+            return
+        prog = self.cams.get(cam)
+        if prog is None or prog.state in ("pronta", "erro") or (prog.until is not None and prog.until > until + 30):
+            return  # já passou desse ponto
+        prog.until = until + STALL_SKIP
+        prog.errors.append(f"a análise travou duas vezes no vídeo das {fmt(until)[11:19]}: pulei 1 minuto")
+        log.warning("busca %d, câmera %d: travou duas vezes no vídeo das %s; pulando 1 minuto", self.id, prog.camera, fmt(until)[11:19])
+
+    async def _run(self) -> None:
         self.db.update_scan(self.id, started_at=self.scan.get("started_at") or time.time(), error=None)
         self.dir.mkdir(parents=True, exist_ok=True)
         failed = []
@@ -681,12 +752,14 @@ class Scan:
             log.info("apaguei %d vídeos antigos de buscas para caber no limite", removed)
 
     async def camera(self, cam: int, prog: CameraProgress) -> None:
+        self.current = cam
         prog.state = "listando"
         self.write_progress(force=True)
         start = max(self.begin, prog.until - 10) if prog.until else self.begin
         async with self.connection() as conn:
+            # O período inteiro, mesmo retomando: a porcentagem conta todas as gravações.
             # Começa uma hora antes: um arquivo que começou antes do período também conta.
-            files = await conn.query_files(cam - 1, fmt(start - 3600), fmt(self.end))
+            files = await conn.query_files(cam - 1, fmt(self.begin - 3600), fmt(self.end))
         chosen = []
         for f in files:
             try:
@@ -701,6 +774,7 @@ class Scan:
         prog.files = len(chosen)
         prog.bytes = sum(_kb(f) for _, _, f in chosen)
         prog.state = "analisando"
+        prog.base = prog.done  # o que já tinha sido analisado antes de retomar
         if not chosen:
             if not prog.ranges:
                 prog.errors.append("nenhuma gravação nesse período")
@@ -737,6 +811,7 @@ class Scan:
                 break
             finished = False
             for attempt in (1, 2, 3):
+                self.write_progress()  # tentando: não está parado
                 try:
                     finished = await self.download_file(prog, entry, spool, queue, state)
                     break
@@ -762,6 +837,7 @@ class Scan:
                 async for chunk in chunks:
                     prog.received += len(chunk)
                     self.downloaded += len(chunk)
+                    self.write_progress()  # baixando (de 2 em 2 s): o app vê que não parou
                     for fr in demux.frames(chunk):
                         if not fr.key:
                             since_key += 1
@@ -843,6 +919,7 @@ class Scan:
 
     def write_progress(self, force: bool = False) -> None:
         now = time.monotonic()
+        self.moved = now
         if not force and now - self.last_write < PROGRESS_EVERY:
             return
         self.last_write = now
@@ -856,7 +933,9 @@ class Scan:
         done = sum(min(p.done, p.seconds) for p in self.cams.values())
         elapsed = now - self.started
         progress = max(0.0, min(1.0, done / total))
-        rate = done / elapsed if elapsed > 30 and done > 0 else None
+        # Ritmo só com o que foi analisado desta vez: retomada, a parte de antes não custou nada agora.
+        ran = sum(max(0.0, min(p.done, p.seconds) - p.base) for p in self.cams.values())
+        rate = ran / elapsed if elapsed > 30 and ran > 0 else None
         detail = {
             "cameras": {str(c): p.public() for c, p in self.cams.items()},
             "speed_mbs": round(self.downloaded / 1e6 / max(elapsed, 1), 2),
@@ -866,6 +945,30 @@ class Scan:
             "detect_ms": round(self.stats.detect_seconds / self.stats.detections * 1000) if self.stats.detections else None,
         }
         self.db.update_scan(self.id, progress=round(progress, 4), detail=detail)
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _remember_stall(path: Path, scan_id: int, cam: int | None, until: float | None) -> None:
+    """Anota onde travou. Duas vezes seguidas no mesmo ponto, quem retomar pula esse trecho."""
+    old = _read_json(path)
+    same = (
+        old.get("scan") == scan_id and old.get("camera") == cam and until is not None
+        and isinstance(old.get("until"), (int, float)) and abs(old["until"] - until) <= 30
+    )
+    count = old["count"] + 1 if same and isinstance(old.get("count"), int) else 1
+    path.write_text(json.dumps({"scan": scan_id, "camera": cam, "until": until, "count": count}), encoding="utf-8")
+
+
+def _forget_stall(path: Path, scan_id: int) -> None:
+    if _read_json(path).get("scan") == scan_id:
+        path.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- serviço

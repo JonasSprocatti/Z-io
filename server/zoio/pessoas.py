@@ -39,6 +39,7 @@ MAX_WINDOW_HOURS = 48
 WORKER_KEY = "pessoas_worker"
 PC_KEY = "pessoas_pc"
 PC_STALE = 90  # sem notícia do PC por mais que isso (s): ele está desligado ou fechou o programa
+STUCK_AFTER = 180  # segundos sem avançar: o app e o `zoio pessoas estado` avisam que parece parada
 RUNNERS = ("pi", "pc")  # onde a busca é processada
 LEASE_HEADER = "X-Zoio-Lease"  # o "contrato" do PC com a busca que ele pegou (veja pc_take)
 IMAGE_KINDS = ("recorte", "quadro", "rosto")
@@ -59,7 +60,8 @@ CREATE TABLE IF NOT EXISTS buscas (
     finished_at REAL,
     requested_by TEXT,
     runner TEXT NOT NULL DEFAULT 'pi',
-    lease TEXT
+    lease TEXT,
+    moved_at REAL
 );
 CREATE TABLE IF NOT EXISTS passagens (
     id INTEGER PRIMARY KEY,
@@ -175,6 +177,8 @@ class Pessoas:
             self.db.execute("ALTER TABLE buscas ADD COLUMN runner TEXT NOT NULL DEFAULT 'pi'")
         if "lease" not in cols:
             self.db.execute("ALTER TABLE buscas ADD COLUMN lease TEXT")
+        if "moved_at" not in cols:  # banco da 0.8.0
+            self.db.execute("ALTER TABLE buscas ADD COLUMN moved_at REAL")
         self.db.commit()
         self.dir = Path(data_dir) / "pessoas"
 
@@ -206,6 +210,9 @@ class Pessoas:
         d.pop("lease", None)  # só o PC que está com a busca conhece
         d["cameras"] = [int(c) for c in d["cameras"].split(",") if c]
         d["detail"] = json.loads(d["detail"]) if d.get("detail") else {}
+        # Há quantos segundos a busca não avança (relógio do Pi): o app mostra, para saber se travou.
+        moved = d.get("moved_at")
+        d["idle"] = round(max(0.0, time.time() - moved)) if moved and d["state"] in (RUNNING, CANCELLING) else None
         return d
 
     def scan(self, scan_id: int) -> dict | None:
@@ -240,7 +247,7 @@ class Pessoas:
 
     def claim_scan(self, scan_id: int, runner: str = "pi") -> bool:
         """Quem processa pega a busca da fila. Falha se ela foi cancelada ou mudou de lugar nesse meio-tempo."""
-        cur = self.db.execute("UPDATE buscas SET state = ? WHERE id = ? AND state = ? AND runner = ?", (RUNNING, scan_id, QUEUED, runner))
+        cur = self.db.execute("UPDATE buscas SET state = ?, moved_at = ? WHERE id = ? AND state = ? AND runner = ?", (RUNNING, time.time(), scan_id, QUEUED, runner))
         self.db.commit()
         return cur.rowcount == 1
 
@@ -270,7 +277,9 @@ class Pessoas:
     def update_scan(self, scan_id: int, **fields) -> None:
         if "detail" in fields and not isinstance(fields["detail"], (str, type(None))):
             fields["detail"] = json.dumps(fields["detail"], ensure_ascii=False)
-        allowed = {"state", "progress", "detail", "error", "started_at", "finished_at"}
+        if "progress" in fields or "detail" in fields:
+            fields["moved_at"] = time.time()  # quem analisa só escreve o andamento quando algo mudou
+        allowed = {"state", "progress", "detail", "error", "started_at", "finished_at", "moved_at"}
         if set(fields) - allowed:
             raise ValueError(f"campos inválidos: {set(fields) - allowed}")
         sets = ", ".join(f"{k} = ?" for k in fields)
@@ -578,7 +587,8 @@ class Pessoas:
             if self.claim_scan(scan["id"], "pc"):
                 scan_id = scan["id"]
         lease = secrets.token_hex(16)
-        self.db.execute("UPDATE buscas SET lease = ?, started_at = COALESCE(started_at, ?), error = NULL WHERE id = ?", (lease, time.time(), scan_id))
+        now = time.time()
+        self.db.execute("UPDATE buscas SET lease = ?, started_at = COALESCE(started_at, ?), moved_at = ?, error = NULL WHERE id = ?", (lease, now, now, scan_id))
         self.db.commit()
         return self.scan(scan_id), lease
 

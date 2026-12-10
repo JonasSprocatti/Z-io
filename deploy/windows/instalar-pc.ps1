@@ -108,8 +108,22 @@ if (Test-Path $EnvFile) {
 
 Step 'Atalho na area de trabalho'
 $zoio = Join-Path $Dir 'Scripts\zoio.exe'
-$text = "@echo off`r`ntitle Zoio no PC`r`ncd /d `"$Dir`"`r`n`"$zoio`" --env `"$EnvFile`" pessoas pc`r`necho.`r`npause`r`n"
-[IO.File]::WriteAllText($Cmd, $text, [Text.Encoding]::ASCII)
+# Saida 75: a analise travou e o programa fechou para se soltar. Abre de novo e continua dali.
+$cmdLines = @(
+    '@echo off',
+    'title Zoio no PC',
+    "cd /d `"$Dir`"",
+    ':inicio',
+    "`"$zoio`" --env `"$EnvFile`" pessoas pc",
+    'if %errorlevel%==75 (',
+    '  echo A analise travou e vai recomecar sozinha em 10 segundos, de onde parou.',
+    '  timeout /t 10 /nobreak >nul',
+    '  goto inicio',
+    ')',
+    'echo.',
+    'pause'
+)
+[IO.File]::WriteAllText($Cmd, (($cmdLines -join "`r`n") + "`r`n"), [Text.Encoding]::ASCII)
 try {
     $desktop = [Environment]::GetFolderPath('Desktop')
     $shell = New-Object -ComObject WScript.Shell

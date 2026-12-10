@@ -680,7 +680,8 @@ async def api_pessoas_scan(request: web.Request) -> web.Response:
     scan = db.scan(_path_id(request))
     if scan is None:
         raise web.HTTPNotFound(text="busca não encontrada")
-    return web.json_response({**scan, "pc": _pc_public(db)})
+    # worker_online: com o serviço do Pi fora do ar, a busca do Pi não anda (o app avisa na própria busca)
+    return web.json_response({**scan, "pc": _pc_public(db), "worker_online": db.worker_status()["online"]})
 
 
 async def api_pessoas_scan_timeline(request: web.Request) -> web.Response:
